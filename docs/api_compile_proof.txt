@@ -1,0 +1,60 @@
+Compile proof for include/gebt/api/*.hpp  --  generated 2026-11-29
+=====================================================================
+
+Historical record for the earlier Input/Builder/Interface declarations.
+The current calling-boundary design and acceptance criteria are in api_design.md.
+
+Command (as specified)
+----------------------
+$ g++ -std=c++20 -I/home/yhr/BYU/.refcode/libgebt/include -I/usr/include/eigen3 \
+      -fsyntax-only /tmp/api_tu.cpp
+exit=0   (no output, no diagnostics)
+
+Stricter re-run
+---------------
+$ g++ -std=c++20 -I/home/yhr/BYU/.refcode/libgebt/include -I/usr/include/eigen3 \
+      -fsyntax-only -Wall -Wextra -Wpedantic /tmp/api_tu.cpp
+exit=0   (clean)
+
+The POD-at-the-boundary rule, proved rather than claimed
+--------------------------------------------------------
+The api headers do not require Eigen at all -- only the conversion declarations at the bottom of
+types.hpp would, and they are forward-declared, not included. Verified by compiling the umbrella
+header with NO Eigen include path:
+
+$ printf '#include <gebt/api/gebt.hpp>\nint main(){ return 0; }\n' > /tmp/noeigen.cpp
+$ g++ -std=c++20 -I/home/yhr/BYU/.refcode/libgebt/include -fsyntax-only /tmp/noeigen.cpp
+exit=0
+
+So a caller who only wants Step() + NodeData never sees Eigen. Only a TU that includes
+gebt/math/types.hpp (for the conversion helpers) does.
+
+What the historical TU asserts (10 groups)
+------------------------------------------------------------------
+1. POD-at-the-boundary: is_aggregate / is_trivially_copyable / is_standard_layout for every leaf
+   input type, plus exact sizeof (Vector3==3*double, Pose==7*double, Matrix6==36*double, ...).
+2. No Eigen at the boundary: the api POD aliases are NOT the Eigen aliases; catch-all
+   IsEigenType<> template never specialises.
+3. Aggregate initialisation works (RefAxisPointInput{0.5,{1.,2.,3.}}, SectionInput{0.,{{}},{{}}}).
+4. NodeData is deliberately NOT an aggregate and not default-constructible (explicit id ctor,
+   mirroring kynema node_data.hpp:40).
+5. Defaults match kynema: SolutionInput{dynamic, 0.01, 0.0, 10, 1e-5, 1e-3, 20, {0,0,0}},
+   RootInput::prescribe==false, ConstraintInput::derive_offset==true,
+   kInvalidId==9999999, kMaxGeometryPoints==10.
+6. All 26 fluent setters return the builder by reference; accessors return what they promise.
+7. Facade shape: Step()->bool, GetNode()->NodeData, GetBody()->BodyData,
+   LastStep()->const StepDiagnostics&, move-only (not copyable).
+8. ConstraintType enum values 0..3 and kAxial==0..kTorsion==5, kDofsPerNode==6.
+9. Quat::RowsAtCompileTime==4, Vec3/Vec6/Mat6 compile-time sizes match the POD element counts.
+10. All four documented call sequences (static / dynamic / twist / joint) compile as unevaluated
+    bodies -- if a documented sequence stops being expressible, the proof fails to build.
+
+Deliberately not asserted (row counts were recorded as D7):
+  - constraint row counts (5 revolute / 6 otherwise): NumRowsForConstraint is not constexpr
+    (gebt/model/model.hpp:49).
+  - BeamInput's numeric defaults: it holds std::vector, and GCC 11 has no constexpr vector.
+
+The syntax-only check does not exercise linkage. The draft facade's Build() and Step()
+have no definitions in the library.
+
+Full TU source: reproduced in the delivery report (also at /tmp/api_tu.cpp in the build container).
