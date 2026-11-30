@@ -1,0 +1,110 @@
+# Python 绑定方案
+
+范围：只决定 Python 侧绑定方式与落地路径，不改代码。**handle 分层、状态码与数组布局以 [abi_overview.md](abi_overview.md) 为准。**事实基线（本仓库 dev 分支实测）：`bindings/python/gebt.py` 38 行，只有 `CDLL` 查找器（`GEBT_LIB` → `build/libgebt.so` → `find_library("gebt")`，`gebt.py:14-27`），无 C 符号可用；`include/gebt/api/*` 共 1274 行、零实现（`nm -D libgebt.so` 中 `gebt::api` 符号数为 0）；`CMakeLists.txt` 有 `BUILD_SHARED_LIBS`（L16）但**无任何 `install()` 规则**，`project()` 无 `VERSION`（L2），生成的 SONAME 为无版本 `libgebt.so`，并有 81 个 `gebt::` C++ 符号与 Eigen 模板外泄；14 个 `xval/golden/*.tsv` 与 14 个 `tests/xval_*.cpp` 一一对应。
+
+## 结论
+
+- **v1 用 ctypes over 新的 C ABI**（`include/gebt/gebt_c.h`），纯 `.py` 包 + 预编译 `libgebt.so`；不引入 pybind11/nanobind/cffi 的任何构建期依赖。
+- C ABI 是本项目既定规划（`docs/api_design.md:29-39`、`README.md:5-7`）且是 Julia/第三方 C 驱动的唯一界面；它的成本**不属于** ctypes（pybind11 要么另写一套 C++ 绑定表面，要么最终仍包 C ABI）。
+- 开销不是决策因素：设每步 4 次调用（read_nodes、set_loads、step、一次结果/诊断读取），1e4 步；按 1–3 µs/次的假设 = 0.04–0.12 s，本机实测简单/指针参数调用 0.12–0.23 µs、128 KB bulk 写 2.9 µs，实测路径约 0.01–0.04 s——对比每步 0.1–1 ms 的求解（1e4 步共 1–10 s），占比 0.1%–4%。pybind11 每步省 ~0.4 µs，全 1e4 步只省 ~4 ms。
+- 性能靠**批量化 ABI**而非 FFI 选型：每步只做 3 次必要的 bulk 调用（read/set/step），输入数组直接传 numpy 指针，输出写进调用方预分配 `(N,32)` 数组，稳态零分配。
+- 错误策略：C ABI 全 `extern "C"` + 内部 `try/catch(...)`，返回状态码 + 线程局部 `last_error`；Python 侧映射为 `StatusError` 子类（同时继承 `ValueError`/`IndexError`/`RuntimeError`）。**Step 不收敛是物理结果不是错误**（`api/types.hpp:105-115` 的既定策略），返回 `StepResult`，默认不抛；`NotConvergedError` 只作 `strict=True` 的载体。
+- 打包：补 CMake `install()`/`VERSION`/`SOVERSION`/符号可见性，用 scikit-build-core + auditwheel 出一条 `py3-none-manylinux_2_28_x86_64` 轮子，**一个轮子覆盖所有 Python 版本**（ctypes 不绑定 CPython ABI）；头文件不随 wheel 发布（运行时不需要），但随 `cmake --install` 发布给 C/Julia 使用者。
+- 前置依赖：C ABI 应是 `gebt::api` 的薄壳，所以真正的前置是**实现 api/**（1274 行声明）；若跳过 api/ 直接接 `gebt::Model`，会多出第三条建模路径，与 `tests/*` 漂移。
+- 与 kynema 的偏移是**取向**不是缺口：不做 C++ 对象镜像、自建 C ABI；数值语义按 golden 对齐，但 Python 对象模型与 kynema 的 C++ 类不兼容（迁移需重写驱动层）。
+
+## 方案对比
+
+| 维度 | ctypes（推荐） | pybind11 | cffi（API 模式） | nanobind |
+|---|---|---|---|---|
+| 依赖/构建复杂度 | 0：stdlib；只需 `.so` | 构建期需 Python 头、C++ 编译器、pybind11 包 | 运行时需 `cffi`；API 模式额外 C 编译步骤 | 同 pybind11（更轻），需 nanobind 包 |
+| 调用开销（实测/量级） | 0.12–0.23 µs（简单/指针）；`ndpointer` 校验 +1.3 µs | ~0.05–0.2 µs | ~0.3–1 µs（ABI 模式），API 模式接近 C | ~0.1 µs |
+| 4 调用/步 × 1e4 步总开销 | 0.01–0.04 s（保守假设 0.04–0.12 s） | ~0.004 s | ~0.02–0.05 s | ~0.004 s |
+| numpy 互操作 | 手工：`arr.ctypes.data` 直接传指针；输出写 numpy 缓冲，无中间对象 | 自动 `py::array_t`（仍需 numpy 头） | 较好：`frombuffer`/`as_array`，手写 cdef | 自动，numpy 支持成熟度弱于 pybind11 |
+| 异常映射 | 手写 `_check(status)`，可控且零魔法 | 自动（需在 C++ 侧暴露异常，或仍转状态码） | 手写 | 自动 |
+| 调试/打包 | 纯 `.py` 可 `pdb`/改后即生效；轮子 `py3-none-<platform>` | 需为每个 CPython 版本出轮子（或 abi3 折衷），调试进 C++ | 轮子需带 cffi，API 模式需编译 | 同 pybind11，工具链生态较新 |
+| Windows/macOS | 同一套代码；`CDLL`、`add_dll_directory`、`.dylib` 差异小 | 每平台各自编译/链接 | 同左 | 同左 |
+| Julia 复用 | **同一 C ABI 直接 `ccall`** | 不能复用（除非再写 C ABI） | 不能直接复用 | 不能直接复用 |
+| 长期维护 | 需自管 ABI（版本号、符号检查、结构体演进）；绑定层易改 | C++ 表面即公开 API，重构即破坏绑定；多平台构建链维护重 | 中等：cdef 与 C 头两处同步 | 同 pybind11，且上游较新 |
+
+## 推荐与模块 API 草案（代码块）
+
+分层：`gebt::api`（C++，唯一实现）→ `gebt_c.h`（薄壳，~600–900 行 C++ + 200 行头）→ `bindings/python/gebt/`（~300 行 Python）。热点若真出现（需 profile 证明 >5%），再加 cffi 或 pybind11 快路径**包同一 C ABI**，不动语义。
+
+```python
+import numpy as np
+import gebt                                  # gebt.Simulation / gebt.load / gebt.abi_version
+
+spec = gebt.ModelSpec(                       # 纯数据规格；构建一次，之后只操作句柄
+    beam=gebt.BeamSpec(
+        element_order=14,
+        ref_axis=[(0.0, (0., 0., 0.)), (1.0, (10., 0., 0.))],
+        sections=[(0.0, M6, C6)],            # (s, 6x6 质量, 6x6 刚度), float64 C 连续
+        root=gebt.FixRoot(),
+        damping=np.zeros(6),
+    ),
+    solution=gebt.SolutionSpec(dynamic=False, time_step=0.01, rho_inf=0.0,
+                               max_iter=10, atol=1e-11, rtol=1e-9,
+                               static_load_retries=20, gravity=(0., 0., -9.81)),
+    constraints=[gebt.RevoluteJoint(node_a=5, node_b=6, axis=(0., 0., 1.))],
+)
+
+with gebt.Simulation(spec) as sim:           # __init__ == C++ Build()；显式写法 Simulation.build(spec)
+    n = sim.num_nodes
+    nodes = np.empty((n, gebt.NODE_COLUMNS))  # 32 列: pos7|disp7|vel6|acc6|loads6，复用
+    loads = np.empty((n, 6))
+    for k in range(10_000):
+        sim.read_nodes(out=nodes)             # 写调用方缓冲；1 次 bulk copy，无中间对象
+        loads[:, 0] = -0.5 * nodes[:, gebt.POS + 2]   # 这里换成真实气动/外部载荷
+        sim.set_loads(loads)                  # (N,6) 指针直传，替换 State::f
+        res = sim.step()                      # StepResult；不收敛不抛
+        if not res.converged:                 # 静态 bisection 回滚到 res.load_factor
+            break
+        if k % 100 == 0:
+            sim.save_state()                  # restore_state() 可重放
+    sim.constraint_loads(0)                   # 反力 (行数,)，新数组
+```
+
+`Simulation` 只持**一个** C 句柄（build 后 builder 由 C 消费）：不拆 model/state 两个运行期句柄，避免 model 先于 state 释放的悬垂；将来 CFD 耦合需要模型查询时，只加 `borrowed` 只读查询函数，生命周期不越出 sim。`NODE_COLUMNS=32`（NodeData 的 33 列去掉冗余 `id`，行号即 id）。
+
+## ctypes 实现细节（错误/内存/生命周期）
+
+- **argtypes/restype 在模块 import 时一次性声明**，不在调用点现场建列表；热路径用 `c_void_p` + `arr.ctypes.data`（实测 ~0.23 µs），**不用 `ndpointer`**（每次 +1.3 µs）；只在构建期（冷路径）用 `ndpointer` 做 dtype/contiguity 校验。
+- **错误**：`int32_t` 状态码（0=OK, 1=INVALID_ARG, 2=OUT_OF_RANGE, 3=STATE, 4=OOM, 5=INTERNAL）；`gebt_last_error()` 返回线程局部字符串指针，下次同线程调用即失效 → Python 立即 `decode()`。每个 C 入口 `try/catch(...)`，任何 C++ 异常不得跨 ABI（`gebt::api` 本身是抛异常的，见 `types.hpp:91-115`）。
+- **异常类**：`GebtError(RuntimeError)` → `StatusError(GebtError)`；按状态再派生 `InvalidArgumentError(StatusError, ValueError)`、`OutOfRangeError(StatusError, IndexError)`、`StateError(StatusError, RuntimeError)`，这样 `except ValueError` 等 Python 惯用法仍成立。`NotConvergedError(GebtError)` 只由 `sim.step(strict=True)` 抛，理由：不收敛时状态已回滚到最近一次收敛构型，属正常控制流（静态加载爬升必然经历），默认抛会把循环写成 try/except 且丢掉 `load_factor` 诊断。
+- **内存**：所有输入/输出数组由 **Python 分配并持有**，C 只借指针、不保存、不释放；`read_nodes(out=...)` 返回 `out` 本身（同一块内存），不返回 `np.ctypeslib.as_array` 的 C 内存视图——否则 `Simulation` 释放后视图悬垂，且 `frombuffer`/`as_array` 的可写标志与 stride 语义要额外维护。确实需要零拷贝视图时，提供 `owner` 包装类（数组 + 强引用 sim + `writeable=False`），不进 v1。
+- **生命周期**：`close()` 幂等——`h = self._h; self._h = None; self._free(h)`（先摘句柄再 free，防重入/双 free）；所有方法先 `_live()` 检查，已关闭抛 `RuntimeError`。`__del__` 只做 `try: self.close() except Exception: pass`，并**把 free 函数预先绑到实例属性**（解释器关闭时模块全局可能已为 None）。把 `with` 写成文档推荐用法，`__del__` 只作兜底。
+- **线程**：`CDLL` 调用期间释放 GIL（ctypes 默认），`Step()` 不冻结其它线程；但一个 `Simulation` 同一时刻只能被一个线程使用（C++ 内部 State/求解器无锁），文档明确"一 sim 一线程"，ABI 不加锁。ABI 无 C→Python 回调（载荷在两次调用之间由 Python 算），因此没有 GIL 重入问题——这是选 C ABI 的额外收益。
+
+## 打包与 CI
+
+- **CMake**：`project(libgebt VERSION 0.1.0)`；`GNUInstallDirs`；`set_target_properties(gebt PROPERTIES VERSION 0.1.0 SOVERSION 0)`（当前 SONAME 无版本，升级会静默换 ABI）；`install(TARGETS gebt EXPORT gebtTargets ...)` + `install(DIRECTORY include/gebt ...)` + `gebtConfig.cmake`（C++/Julia 使用者需要）；`-fvisibility=hidden` + `GEBT_API` 导出宏（现状 81 个 `gebt::` 符号外泄；验收时 `nm -D --defined-only | grep -v ' gebt_'` 应只剩标准库/弱符号）。
+- **C 头**：`include/gebt/gebt_c.h` 纯 C99，只含 `stdint.h`/`stddef.h`，只用 `double`/`uint64_t`/不透明指针，不出现 `bool`/`size_t`/STL/异常；结构体要么不透明，要么带 `size` 字段。ctypes 运行时**不需要**这个头，但 install 与 C/Julia 编译期需要；不放进 wheel。
+- **wheel**：`pyproject.toml` + scikit-build-core（CMake 已是构建系统，手工 `bdist_wheel` 要复刻 install 逻辑）；`wheel.py-api = "py3"` + `wheel.platlib = true` 得到 `py3-none-linux_x86_64`（纯 Python 代码 + 随包 `.so`，绝不能落到 `none-any`），manylinux 标签由 manylinux 容器内构建 + `auditwheel repair` 得到（本库只依赖 libstdc++/libm/libgcc，repair 只重打标签）；包布局 `gebt/__init__.py`（内含 ctypes 层）+ `gebt/_libs/libgebt.so.0`；默认 wheel = Release + `BUILD_SHARED_LIBS=ON` + 纯 Eigen（Kokkos 关闭），GPU/Kokkos 变体单独 tag。
+- **查找顺序**：`GEBT_LIB` → 包内 `_libs/`（相对 `__file__`）→ `<repo>/build/libgebt.so`（开发树）→ `find_library("gebt")` → `OSError` 并打印构建命令；加载后立刻校验 `gebt_abi_version()` 的 major 与 Python 侧期望一致（开发树里的旧 `.so` 是最常见的误加载源）。
+- **CI**：Linux GitHub Actions：Release shared 构建 + `ctest`（现有 14 xval 是正确性 gate）→ `cmake --install /tmp/gebt` → **从 install 前缀（而非 build 树）**跑 `pytest` → `pip wheel` 后在干净 venv 安装再跑一遍；macOS arm64 一条；Windows MSVC 可选（C ABI 用 `stdint`/显式 cdecl 即可支持）；导出符号检查；可选 Julia job 用 `ccall((:gebt_abi_version, lib), Cint, ())` 证明 ABI 可移植。
+- **pytest 三层**：①契约层（loader 查找顺序、ABI 版本拒绝、状态码→异常类、closed/double-close、`with`）；②数值层（Python 驱动 case，与 `xval/golden/*.tsv` 比对，解析规则同 `xval/golden.hpp`：`#` 元数据顺序无关、`# tol`/`# columns`/`# step_gap`/`# vector`，行数/列数严格对齐且步号按 `step_gap` 递增，四元数按 `q ~ -q` 归一，判据 `|Δ| ≤ atol + rtol|g|`）；③生命周期/性能层（1e4 步 RSS 不增、单次调用 <5 µs、总开销占墙钟 <5%）。
+- **防漂移**：不为 14 个 case 各写第三份工况定义（现状已是 kynema 生成器与 `tests/xval_*.cpp` 各一份，见 `xval/README.md`）。Python 先只覆盖几何已数据化的 `iea15mw`+2 个解析用例，其余继续由 ctest 门禁；中期把工况参数抽到 `xval/cases/*.tsv` 由 C++/Python 共读，才扩到全 14 例。
+
+## 与 kynema-fmb 的偏移
+
+- 事实：kynema-fmb 仓库（main）根目录只有 `src/ tests/ docs/ recipes/ cmake/` 等，**无 bindings/python、无 C 头**（GitHub API 核对）；其对外边界是 C++ `interfaces/`（`BladeInterface`/`BeamBuilder`），`NodeData` 是带构造函数与方法的 C++ struct（本项目 `include/gebt/api/node_data.hpp:42-63` 因同样理由也不可直接当 C struct），两者都不能跨语言直接用。
+- 本项目 `docs/api_design.md` 已把"Python/Julia 读运动→算载荷→写载荷→步进"定为 C ABI 的职责划分，所以**自建 C ABI 是设计取向**，不是与 kynema 的 parity 缺口；数值语义由 14 个 golden 保证（判据 `|Δ| ≤ atol + rtol|g|`，见 `xval/README.md`）。
+- 后果：Python 对象模型与 kynema 的 C++ 类不兼容——没有 `BladeInterface`/`Turbine` 镜像、没有 aero/controller/outputs（`docs/upstream_parity_audit.md:115-116` 的缺口），从 kynema 生态迁来的代码要重写驱动层而非换 import；但求解语义一致（同一 GEBT 离散、同一 generalized-alpha、同一约束形式）。
+- 收益：绑定不被 C++ 重构打破（PIMPL/内部头演进只动 api/ 实现）；Julia 与 Python 共用一份 ABI；轮子与 CPython 版本解耦；C ABI 可被 C/Fortran 直接 `dlopen`。
+- 风险与缓解：C ABI 会成为第二套公开表面 → 只做 `gebt::api` 的薄壳（同一校验、同一错误映射），并加"C ABI 与 api/ 同一 fixture 数值同源"回归；多体/aero 的能力缺口靠绑定层无法弥补，需保持文档明示。
+
+## 验收清单
+
+1. `gebt_c.h` 以 `gcc -std=c99 -fsyntax-only` 通过，无 C++/Eigen/异常类型；所有入口 `extern "C"` + `GEBT_API` + 内部 `catch(...)`。
+2. `gebt_abi_version()` 返回 1；加载器拒绝 major 不匹配的 `.so`；`GEBT_LIB` 指向不存在路径时报错含构建命令。
+3. `nm -D --defined-only libgebt.so` 只多出 `gebt_*` 导出，无新增 `gebt::` C++ 符号。
+4. `cmake --install build --prefix /tmp/gebt` 产出 `lib/libgebt.so.0.1.0`+`.so.0`+`.so`、`include/gebt/gebt_c.h`、`lib/cmake/gebt/*.cmake`；从该前缀（非 build 树）`import gebt` 成功。
+5. `pip wheel .` 得到 `py3-none-linux_x86_64`（`auditwheel repair` 后为 `py3-none-manylinux_2_28_x86_64`），内含 `gebt/_libs/libgebt.so.0`，不是 `none-any`；干净 venv 安装后 `pytest` 全绿。
+6. cantilever 三个静载步经 Python 复现 `tests/cantilever.cpp` 的值（1e-6 判据）；curved 的 bisection 由 Python 驱动、`load_factor` 轨迹与 C++ 一致。
+7. N=500 的 `read_nodes(out=...)` 与逐点 `GetNode` 抽查 3 点的 position/displacement/velocity 布局一致（列偏移 `POS=0, DISP=7, VEL=14, ACC=20, LOAD=26`），四元数符号按 `q ~ -q` 归一比较。
+8. 1e4 步循环：稳态无新分配（同 `out` 数组复用），单次调用 <5 µs，RSS 不增长；总绑定开销 < 求解墙钟 5%。
+9. 不收敛路径：静载过大时 `step()` 返回 `converged=False` 且状态回滚，无异常；`strict=True` 抛 `NotConvergedError`。
+10. 错误路径：`dt<=0`、section `s` 越界、`AddConstraint` 在首步后调用 → 映射到 `InvalidArgumentError`/`OutOfRangeError`/`StateError`，`str(e)` 含 C 侧消息，进程不崩。
+11. `with` 退出后所有方法抛 `RuntimeError`；`close()` 两次安全；`del sim` 后无 double-free（glibc/valgrind smoke 可选）。
+12. 14 个 golden 仍由 ctest 门禁；Python xval 先覆盖 `iea15mw`（几何已在 `xval/data/iea15mw_beam.tsv`，数据驱动）+ 2 个解析用例（`spring_mass`/`precession`），其余不复制工况定义；"工况定义单一来源（`xval/cases/*.tsv` 供 C++/Python 共用）"作为后续重构项登记。

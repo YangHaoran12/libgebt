@@ -1,5 +1,8 @@
 # libgebt public API design
 
+> **实现前必读**：C ABI 的最终决策（handle 粒度、错误模型、数组布局、Python 绑定）见
+> [abi_overview.md](abi_overview.md) 及其四份子备忘；本文是最初的设计草案，冲突处以决策记录为准。
+
 libgebt is a geometrically exact beam solver built in C++20 with Eigen 5.x as its
 only third-party dependency. The planned C ABI gives Python and Julia access to
 the same structural solver as C++ callers. Kynema-fmb provides formulation and

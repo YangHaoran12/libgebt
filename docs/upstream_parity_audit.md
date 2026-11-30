@@ -89,18 +89,16 @@ libgebt 原实现 `src/solver/constraints.cpp:84-87` 折成 `Log(R_t (R_c R_b)�
 
 1. **融合 QP 内核**：上游 `UpdateSystemVariablesBeams` 把每 QP 量算进持久缓冲，libgebt 在组装内按需求值。同一 `State` 上重算等价；残差累加顺序（节点外层/QP 内层）与上游相同 → **残差可称逐位一致**的前提成立（`docs/audit/02_kernels.md` 第 34 行）。
 2. **刚度切线是精确 Jacobian**：上游 17 块拼装与其自身残差差 `5.5e-5…1.1e-3`，libgebt 融合解析导数与自身残差 FD 自洽 `2.3e-10`（`docs/audit/02b_dd1_check.md`）。**不要为了"逐项对表"把上游分块搬回来**，那会把切线从精确退化为近似。
-3. **旋转残差用 Log、上游用 axial(`sinθ·axis`)**：零点集相同；libgebt 的 `B` 是自身残差的精确 Jacobian，上游那一对相对其自身残差是转置的（准 Newton）。后果：**跨实现比"迭代数/残差历史"会不一致，比"收敛状态"可以**。交叉验证判据必须按状态量定，不能按迭代数定。
+3. **旋转残差用 principal Log、上游用 `axial(R)=sinθ·a`**：预期零流形相同，但 log 的退化点在整圈（不可达），sin 形式在半转（π）处残差恒零、Jacobian 秩 1，会把 180° 错误构型当收敛。**跨实现只比状态/物理量，不比迭代数或残差历史**；推导与 λ 的 `sinc(θ)` 换算见 [intentional_deviations.md](intentional_deviations.md) 第 2 节。
 4. **SparseLU vs DSS**：上游把 CSR 当 CSC 再转置求解，净效果同 `A x = b`，差别只在主元/排序 → 舍入级。
 5. **静态二分三处偏离**（均已写进 `src/step/step.cpp` 的注释）：回滚同时恢复 λ；重试不重跑
    预测器（已实测：只影响已失败工况，方向不固定）；返回前把 `f` 恢复成全载荷（上游留在最后
    一次缩放后的值）。
-6. **Bottasso 缩放不实现**（原 C3，判定为 B + 文档化）。kynema 把梁块与 b 的系统行乘
-   `conditioner=βh²`、再把解出的 λ 除回（`solver/contribute_beams_to_sparse_matrix.hpp:62`、
-   `solver/condition_system.hpp:16,30`、`step/solve_system.hpp:20-38`）。精确算术下等价，但
-   只缩放系统块会让 KKT 失衡；实测 revolute 模型（`tests/revolute_joint.cpp` 的工况）：
-   缩放后 `SparseLU::info()==NumericalIssue`，未缩放解出 `|Ax-b|=1.1e-12`；47×47 稠密 SVD 的
-   条件数 2.2e22（缩放）vs 9.9e20（未缩放）。kynema 的 KLU 内部做均衡，Eigen SparseLU 不做。
-   因此保留未缩放求解，`Assembler::Solve` 里写清理由，不再谎称已缩放。
+6. **Bottasso 缩放不实现**（原 C3，判定为 B + 文档化）：上游把结构块与 b 的系统行乘
+   `conditioner=βh²`、解出的 λ 再除回（`step/solve_system.hpp:20-38`），精确算术下这只是乘子规范
+   `λ̃=cλ`，但同余不保条件数——实测 revolute 模型上照做会让 Eigen SparseLU `NumericalIssue`。
+   数学推导、后端（KLU 行缩放 vs SparseLU）对比与决策理由见
+   [intentional_deviations.md](intentional_deviations.md) 第 1 节。
 7. **防护性守卫**：LU `info()` + 1e-8 相对残差闸门、`J<=0`/`n_nodes<2` 抛错、`eta` 的 `|m|>1e-12` 守卫、零长四元数返回 identity——上游没有，只在退化/病态输入上生效。
 
 ## 6. 未移植（D 类）与受影响的上游 dynamic 用例

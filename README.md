@@ -40,6 +40,25 @@ ctest --test-dir build --output-on-failure
 Add `-DBUILD_SHARED_LIBS=ON` at configure time to build `libgebt.so`. Set
 `Eigen3_DIR` or `CMAKE_PREFIX_PATH` for an Eigen installation in a custom location.
 
+## Relationship to kynema-fmb / intentional deviations
+
+libgebt tracks kynema-fmb `be5bd1b` and, by default, follows its beam formulation, constraint
+semantics, data layout and solver conventions; the regressions above reproduce its golden
+values. Two places deviate deliberately, both recorded as design decisions (with the math)
+rather than defects in [docs/intentional_deviations.md](docs/intentional_deviations.md):
+
+- **No Bottasso multiplier scaling.** We solve the unscaled KKT system. In exact arithmetic this
+  is equivalent to kynema's multiplier gauge and changes no solution; it avoids a factorization
+  failure that the scaled form produced with Eigen's SparseLU on jointed models.
+- **Principal-log rotation residuals** (`Log(R) = θa`) instead of kynema's `axial(R) = sinθ·a`.
+  Same intended constraint manifold and physical reactions, but the Jacobian stays full rank at a
+  half turn, where the `sin` form would silently accept a 180° misalignment.
+
+Consequently, cross-validation against kynema-fmb compares states (`q`, `v`, `vd`), physical
+reaction forces, energies and convergence status; it does not compare iteration counts, residual
+histories or raw multipliers. The C ABI is described separately in
+[docs/abi_overview.md](docs/abi_overview.md).
+
 ## What is here
 
 ```
