@@ -132,6 +132,11 @@ endif()
 # libgebt
 # ==============================================================================
 add_library(gebt
+  src/api/builders.cpp
+  src/api/inputs.cpp
+  src/api/interface.cpp
+  src/api/internal.cpp
+  src/api/node_data.cpp
   src/math/quaternion.cpp
   src/math/quadrature.cpp
   src/model/model.cpp
@@ -380,6 +385,19 @@ target_link_libraries(gebt_xval_dynamic_composite PRIVATE gebt)
 target_compile_definitions(gebt_xval_dynamic_composite PRIVATE
     GEBT_XVAL_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xval/golden")
 add_test(NAME xval_dynamic_composite COMMAND gebt_xval_dynamic_composite)
+
+# Public-API acceptance tests (include/gebt/api). The first reproduces the dynamic_composite
+# cross-validation case through the facade only; the second builds the same four-constraint models
+# through the facade and through the low-level API and compares the trajectories.
+add_executable(gebt_api_single_beam tests/api_single_beam.cpp)
+target_link_libraries(gebt_api_single_beam PRIVATE gebt)
+target_compile_definitions(gebt_api_single_beam PRIVATE
+    GEBT_XVAL_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xval/golden")
+add_test(NAME api_single_beam COMMAND gebt_api_single_beam)
+
+add_executable(gebt_api_constraints tests/api_constraints.cpp)
+target_link_libraries(gebt_api_constraints PRIVATE gebt)
+add_test(NAME api_constraints COMMAND gebt_api_constraints)
 
 add_executable(gebt_composite tests/composite_bending.cpp)
 target_link_libraries(gebt_composite PRIVATE gebt)
