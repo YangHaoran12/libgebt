@@ -1,7 +1,7 @@
 # C ABI 数组与内存布局
 
-冻结 `include/gebt/gebt_c.h`（尚未实现，README 列为 planned；`types.hpp:19-20`）中数组、矩阵与节点缓冲区的布局约定。
-**命名与函数签名以 [abi_overview.md](abi_overview.md) 为准**（本文件原先的 `gebt_node_state`/`gebt_model_get_node_states` 已按该文改为 `gebt_node_data`/`gebt_system_get_node_states`）。函数语义与错误码见 [API 设计](api_design.md)。证据取自本仓 `include/gebt/*`、`src/system/beam_kernels.cpp`；上游路径 `K = .refsrc/kynema-fmb-be5bd1b-src`、`KT = .refsrc/kynema-fmb-be5bd1b-tests`（相对本仓父目录）。
+冻结 `include/gebt/gebt_c.h`（v1 已实现；`types.hpp:19-20`）中数组、矩阵与节点缓冲区的布局约定。
+**命名与函数签名以 [abi_overview.md](abi_overview.md) 为准**（本文件原先的 `gebt_node_state`/`gebt_model_get_node_states` 已按该文改为 `gebt_node_data`/`gebt_system_get_node_states`）。函数语义与错误码见 [abi_overview.md](abi_overview.md)（历史草案见 [archive/api_design.md](archive/api_design.md)）。证据取自本仓 `include/gebt/*`、`src/system/beam_kernels.cpp`；上游路径 `K = .refsrc/kynema-fmb-be5bd1b-src`、`KT = .refsrc/kynema-fmb-be5bd1b-tests`（相对本仓父目录）。
 
 ## 结论
 
@@ -41,6 +41,9 @@
 | C 签名 | 一个 `const T*` + `n` + `stride` | 5–7 个指针，各需 stride |
 
 **决策：AoS。** 求解器性能与边界布局无关——库内不零拷贝（`State` 是自有 `std::vector`），任何 ABI 读写在返回值里都要 pack 一次；因此布局按调用侧简单来选，而不是按"假设能免拷贝"来选。AoS 让"一节点 = 一个记录"成为唯一索引单位，一个 `stride_bytes` 就能表达 `[::2]` 切片；与 `NodeData`、与 kynema 的 `double*[7]` 同构；Python 侧 `np.zeros(N, D)` 可直接当输出缓冲。代价是单字段视图带步长——需要连续时在 Python 里 `np.ascontiguousarray`，不要为此把 ABI 改成 SoA。内部 SoA 只影响 get/set 的实现（每次 O(N) 打包），不影响布局选择。
+
+> **状态（2026-12-01）**：下面的结构已在 `include/gebt/gebt_c.h` 中实现并通过 `_Static_assert`；
+> 与实现不一致处以头文件为准。
 
 ## C 结构草案（代码块）
 

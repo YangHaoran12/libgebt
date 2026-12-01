@@ -2,6 +2,10 @@
 
 > 上游 = kynema-fmb `be5bd1b`；测试镜像 `.refsrc/kynema-fmb-be5bd1b-tests/`（内容 = 上游 `tests/`），下文行号均指镜像内文件。libgebt 能力取自 `libgebt/include/gebt/model/model.hpp`（无 Mass/Spring 元素，约束仅 FixedBC/PrescribedBC/RigidJoint/RevoluteJoint/RotationControl）与 `state/integrator.hpp`（Lie 群 generalized-α index-3）。本次只读，未构建、未运行。
 
+> **状态更新（2026-12-01）**：写作时列出的缺口（`MassElement`、`SpringElement`、3 行球铰、
+> revolute 扭矩）此后已补齐，14 个 dynamic 用例已与 kynema-fmb 交叉验证通过；本文的"缺口 A/B"
+> 与移植顺序是当时的盘点，当前进度见 [../upstream_parity_audit.md](../upstream_parity_audit.md) §8。
+
 ## 结论摘要
 - 上游主测试集 = `unit_tests`（16 目录、约 369 个 TEST 宏，全部单点/装配级，`Step(` 零出现）+ `regression_tests`（`regression/` 14 个用例文件+`test_utilities`、`verification/` 7、`interfaces/` 8、`external/` 4）；`documentation_tests/` 是 6 个独立 CMake 教程程序，不进主构建。
 - dynamic 用例共 11 个 regression 文件（33 case，含 6 个 TEST_P）+ 3 个 verification + interfaces/external/documentation 中依赖 aero/controller 的一批。

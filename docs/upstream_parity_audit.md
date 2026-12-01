@@ -5,6 +5,11 @@
 > 判定分类：**A** 等价｜**B** 有意偏离且已论证（不改变数值/行为）｜**C** 未论证偏离或缺陷（需修）｜**D** 未移植｜**E** API 形态差异。
 > 五份切片报告在 `docs/audit/`（共 407 行，每行结论都带两侧 `文件:行号`）；本文是汇总、裁决与行动清单。
 > 日期 2026-11-30。本轮所有"已修"项都跑过 `ctest`：**22/22 通过**。
+>
+> **状态更新（2026-12-01）**：§0 第 6 条与 §7 的"API 对齐目前是纸面"已被后续实现更新：
+> `gebt::api` 门面与 C ABI v1 已实现（`src/api/`、`include/gebt/gebt_c.h`），`ctest` 现为
+> **40/40**（21 核心 + 14 xval + 5 API/C ABI，见 [../README.md](../README.md)）；§11 结尾的
+> 35/35 是当时数字。其余审计结论、判据与判类不变。
 
 ---
 
@@ -27,7 +32,7 @@
    （5.3e-10）、prescribed 旋转根（4.7e-16）、`RotationControl`（1.4e-12）、无质量 hub + rigid
    joint（1.3e-15）、零轴 revolute（6.0e-16）、RotationControl 复合（6.5e-9）、revolute 扭矩
    （4.7e-14），§8。
-6. **API 对齐目前是纸面**：`include/gebt/api/*` 共 1274 行只有声明、零实现，`CMakeLists` 也没有 `src/api/`；"已对齐 kynema interface 层"不成立（§7）。
+6. **API 对齐已落地（2026-12-01 更新）**：`include/gebt/api/*`（1274 行声明）已有实现（`src/api/*`，v1：梁 + 4 种约束），并在其上实现了 C ABI（`include/gebt/gebt_c.h`）；决策与验收见 `docs/abi_overview.md` 与 README。本节写作时"只有声明、零实现"的状态已过时。
 
 ---
 
@@ -110,7 +115,7 @@ libgebt 原实现 `src/solver/constraints.cpp:84-87` 折成 `Log(R_t (R_c R_b)�
 | 3 行球铰（6→3 DOF） | ✅ 已实现（`RigidJoint6DOFsTo3DOFs`，3 行） | `dynamic_heavy_top` |
 | `SpringElement`（k, l0） | ✅ 已实现（`src/system/spring_kernels.cpp`） | `test_spring_mass_system` |
 | `ExtractSystemMatrices`（导出 M/C/K） | ✅ 已实现（`step::ExtractSystemMatrices` + `Assembler::AssembleStructuralMatrix`，与 kynema 同三次参数 pass） | `test_beam_damping` 已交叉验证；`test_beam_system_matrices` 可继续 |
-| `api/` 层实现（1274 行声明零实现） | ❌ 未实现 | C ABI / Python / Julia 绑定；`BladeInterface` 等价层 |
+| `api/` 层实现 | ✅ 已实现 v1（`src/api/*`：梁 + Fixed/Prescribed/RigidJoint/RevoluteJoint）；C ABI 见 `include/gebt/gebt_c.h` | 绑定层已可用；Python 封装待做 |
 | Turbine/Blade 多体、aero/controller、outputs/netcdf | ❌ 明确不做（能力边界） | 上游 `interfaces/`、`external/`、`documentation_tests/` 全部 |
 
 > 3DOF **节点**（`FreedomSignature` 缩减）仍未实现。heavy_top 的 ground 节点在 libgebt 里用 6 dof +
@@ -122,7 +127,7 @@ libgebt 原实现 `src/solver/constraints.cpp:84-87` 折成 `Log(R_t (R_c R_b)�
 
 | 建议 | 现状 | 代价 |
 |---|---|---|
-| 实现 `api/` 层或明确宣告"未实现" | 1274 行声明、零实现、无 `src/api/`；`docs/api_compile_proof.txt` 自认 `Build()/Step()` 无定义 | 大（但这是 C ABI 的唯一出路） |
+| `api/` 层 | ✅ 已实现（`src/api/*`，v1）——见 `docs/abi_overview.md`；C ABI 亦已实现 | 已完成 |
 | `ConstraintType` 数值改回上游（`None=0…RigidJoint6DOFsTo3DOFs=8`） | libgebt 5 值且 `RigidJoint=0`；`api::ConstraintKind` 又是第三套却自称 "one-for-one" | 小（阻塞序列化/ABI，越早越好） |
 | `StepParameters`：补全参构造、删默认构造 | `FromRhoInf` 签名/公式已与上游 ctor 完全一致，但聚合体可默认构造出半有效态 | 小 |
 | 删除注释掉的 `SolveStatus`、死参数 `include_tangent`、死字段 `sp_`/`conditioner` | `assembler.hpp:45-51`、`assembler.cpp:47-49` | 小 |

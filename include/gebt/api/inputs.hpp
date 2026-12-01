@@ -37,7 +37,7 @@ enum class QuadratureStyle : std::uint8_t {
 
 /// One reference-axis keypoint. The caller gives sparse keypoints; the BUILDER fits them onto the
 /// element's GLL basis and derives each node's reference orientation from the fitted tangent
-/// (trap 1 in docs/api_design.md). The caller never places a node.
+/// (trap 1 in docs/archive/api_design.md). The caller never places a node.
 /// kynema-fmb counterpart: BeamBuilder::AddRefAxisPoint (beam_builder.hpp:96-99).
 struct RefAxisPointInput {
     /// Parametric location in [0, 1], non-decreasing across the list, first 0, last 1.

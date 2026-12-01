@@ -1,3 +1,6 @@
+> 状态（2026-12-01）：本文是 2026-11-30 审计快照；RotationControl 顺序、Bottasso 等条目已处置，
+> 见 `docs/upstream_parity_audit.md` §4 与 `docs/intentional_deviations.md`。
+
 # 装配/约束/自由度/求解对照
 
 只读审计。`L:` = `/home/yhr/BYU/.refcode/libgebt/`，`U:` = `.refsrc/kynema-fmb-be5bd1b-src/`；两侧行号均自行 read 核对，旧报告未作证据。判定：A 等价｜B 有意偏离·已论证｜C 未论证/疑似错误｜D 未移植｜E API 形态，附 [高/中/低]。

@@ -30,6 +30,9 @@
 | 未来扩展（输出/线性化/矩阵） | 输出可挂 handle（kynema 的 `Outputs` 就在 `BladeInterface`，`blade_interface.hpp:68`）；但两系统耦合或不同参数并行必须 clone | 输出/矩阵导出挂 `system_*`（`step::ExtractSystemMatrices` 已有，`step.hpp:37-38`），网格导出挂 `model_*`；多 run 输出天然分开 |
 | 内核语义贴合 | 需隐藏 Model，等于再造一个与内核不同粒度的对象；"finalize 后不可变"退化为调用约定 | 与 `Model::CreateSystem*` 同粒度；kynema 的 `CreateSystem` 本身也是按值快照，语义一致（见下节） |
 
+> **状态（2026-12-01）**：本节的 C 草案已在 `include/gebt/gebt_c.h` 中实现（v1，梁 + 4 种约束），
+> 实现细节与最终命名以 `docs/abi_overview.md` 与头文件为准；下面保留起草时的草案作对照。
+
 ## 推荐方案与 C 草案
 
 ```c

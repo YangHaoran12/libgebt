@@ -2,13 +2,20 @@
 
 A lightweight geometrically exact beam (GEBT) solver: Eigen/C++20 core. Port of kynema-fmb's
 beam formulation. The scope is structural beams, with Eigen 5.x as the only third-party
-dependency. The current entry point is C++ through `include/gebt/`. The
-[planned C ABI](docs/api_design.md) covers structural model setup, loads, stepping and
-results for Python and Julia drivers.
+dependency. The C++ entry point is `include/gebt/`: the public facade lives in
+`include/gebt/api/` and keeps Eigen out of the boundary. The **C ABI is implemented** in
+`include/gebt/gebt_c.h` (pure C11; design recorded in
+[docs/abi_overview.md](docs/abi_overview.md)), so Python and Julia bindings can be built on
+it. The Python wrapper itself is still planned; its shape is sketched in
+[docs/python_binding_options.md](docs/python_binding_options.md).
 
 ## Status
 
-The numerical core is implemented and reproduces kynema-fmb's golden regression data:
+The numerical core is implemented and reproduces kynema-fmb's golden regression data.
+`ctest` is **40/40** green on a Release build, in ~2.3 s for the whole suite. Release is
+required: with `-O0` the same suite is roughly 100× slower.
+
+### Core regressions (21)
 
 The "kynema source" column names files in the kynema-fmb source tree at commit
 `be5bd1b` — the version installed by spack at
@@ -26,10 +33,36 @@ working copy is kept in this repository; fetch the sources from
 | `curved_bending` | `verification/static_curved_composite_beam_bending.cpp` | circular-arc beam, F=600 reached by load bisection, **1e-13** |
 | `dynamic_composite` | `verification/dynamic_composite_beam_bending.cpp` | 200 dynamic steps vs BeamDyn reference, all within the 20% band |
 | `kernels` | — | axial `EA·du/L`, symmetric mass, offset-CG gravity, configurational tangent vs finite differences, gyroscopic gating |
-| `constraint_jacobian` | — | constraint Jacobian blocks vs finite differences and prescribed half-turn solves |
-| `model_check` | — | CSR pattern, node loads, constraint reactions and the dynamic predictor |
 
-Build with CMake 3.21 or later, a C++20 compiler and Eigen 5.x.
+The other 13 core tests cover constraints, joints, load bisection, pitch/aero-load packages
+and multi-blade hubs: `revolute_rank_warning`, `constraint_output`, `uniform_aero_load`,
+`prescribed_pitch_static`, `pitch_package_equivalence`, `joint_rank_rule`,
+`bearing_chain`, `hub_multi_blade`, `revolute_joint`, `static_load_bisection`,
+`two_beam_joint`, `constraint_jacobian`, `model_check`.
+
+### Cross-validation against kynema-fmb (14)
+
+`xval/` holds trajectories produced by kynema-fmb itself (`xval/golden/*.tsv`, with the
+generators under `xval/kynema/`) and compares libgebt step by step on the same case with
+the criterion `|Δ| ≤ atol + rtol·|golden|` — not a loose BeamDyn band. Fourteen cases run
+in ctest; representative worst deviations are `dynamic_composite` **5.3e-10** (200 steps),
+`iea15mw` **1.3e-9** (real blade geometry, non-uniform sections) and `heavy_top`
+**2.5e-13** (2 s / 10000 steps). Provenance, per-case tolerances and the regeneration
+workflow are in [xval/README.md](xval/README.md).
+
+### API / C ABI (5)
+
+| test | what it proves |
+|---|---|
+| `api_single_beam` | the `gebt::api` facade reproduces the `dynamic_composite` golden (5.3e-10) |
+| `api_constraints` | Fixed / Prescribed / RigidJoint / RevoluteJoint through the facade are bit-identical to the low-level construction |
+| `capi_single_beam` | the same golden through the C ABI |
+| `capi_contract` | status codes, model freeze, independent systems, save/restore, the four constraint kinds |
+| `capi_header_c11` | `gcc -std=c11 -fsyntax-only` accepts the pure C11 header |
+
+Total: **40/40** (`21` core + `14` cross-validation + `5` API/C ABI).
+
+Build with CMake 3.21 or later, a C++20 compiler and Eigen 5.x:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -56,13 +89,14 @@ rather than defects in [docs/intentional_deviations.md](docs/intentional_deviati
 
 Consequently, cross-validation against kynema-fmb compares states (`q`, `v`, `vd`), physical
 reaction forces, energies and convergence status; it does not compare iteration counts, residual
-histories or raw multipliers. The C ABI is described separately in
+histories or raw multipliers. The implemented C ABI is specified separately in
 [docs/abi_overview.md](docs/abi_overview.md).
 
 ## What is here
 
 ```
 include/gebt/
+  api/        Eigen-free public facade: POD boundary types, builders, Interface/BeamInterface
   math/       types (Vec3/Mat6/Quat, tilde, axial, AX), quaternion ops, GLL/GL quadrature
   model/      Node, BeamElement, Constraint, Model::Finalize (dof numbering + CSR)
   state/      State, generalized-alpha parameters, predictor/corrector, tangent operator
@@ -70,8 +104,11 @@ include/gebt/
   system/     per-QP beam kernels: strain, forces, residual, tangent blocks
   solver/     assembly (KKT blocks), Eigen::SparseLU solve
   step/       one generalized-alpha step
-src/          implementations, one .cpp per layer
-tests/        the regressions above
+  gebt_c.h    pure C11 ABI over the facade (two-level model/system handles)
+src/          implementations, one .cpp per layer, plus src/api/ for the facade and C ABI
+tests/        the 40 ctest regressions: core, xval_*, api_*, capi_*
+xval/         kynema-fmb golden trajectories, generators and step-by-step comparison
+docs/         audit, ABI decisions, intentional deviations and the doc index
 ```
 
 ## Conventions (pinned; see the porting report for the derivations)
@@ -102,5 +139,13 @@ tests/        the regressions above
 
 ## Reference
 
-`../gebt-porting-report.md` — architecture, theory, interfaces, roadmap, acceptance criteria.
-`../gebt_beam_element_report.md` (`/.zh.md`) — element-level derivation and source evidence.
+- [docs/README.md](docs/README.md) — documentation index (current docs vs archive).
+- [docs/upstream_parity_audit.md](docs/upstream_parity_audit.md) — parity audit against
+  kynema-fmb `be5bd1b`.
+- [docs/intentional_deviations.md](docs/intentional_deviations.md) — the two deliberate
+  deviations, with math and measurements.
+- [docs/abi_overview.md](docs/abi_overview.md) — C ABI design decisions (authoritative).
+- `../gebt-porting-report.md` — architecture, theory, interfaces, roadmap, acceptance
+  criteria (**historical / design background**).
+- `../gebt_beam_element_report.md` (`/.zh.md`) — element-level derivation and source
+  evidence (**historical / design background**).

@@ -1,10 +1,14 @@
 """ctypes loader for libgebt. Model construction is done in C++ for now; this module
 exposes the state accessors and the step loop so a Python script can drive and inspect a
-model after the C ABI lands.
+model through the C ABI.
 
-shortcut: no C ABI yet, so this only wraps what the current library exports (nothing).
-It becomes useful once include/gebt/gebt_c.h is implemented; until then the smoke and
-cantilever C++ tests are the real gate.
+The C ABI is implemented: include/gebt/gebt_c.h (pure C11) over the C++ facade in
+include/gebt/api/, with the design decisions recorded in docs/abi_overview.md. This module
+is still only a loader -- it finds and opens libgebt.so and exposes nothing else yet.
+
+shortcut: the ctypes wrapper is not implemented yet. The next step is to follow
+docs/python_binding_options.md (ctypes over the C ABI, a Simulation owning a model/system
+pair); until then the C++ and C ABI tests are the real gate.
 """
 import ctypes
 import ctypes.util

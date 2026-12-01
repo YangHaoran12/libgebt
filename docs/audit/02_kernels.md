@@ -1,3 +1,6 @@
+> 状态（2026-12-01）：本文是 2026-11-30 审计快照；文中"刚度块 `D_D1` 疑似缺项（C）"已由
+> `02b_dd1_check.md` 实测撤销（libgebt 切线是自身残差的精确 Jacobian，降为 B）。
+
 # 梁单元数值内核对照
 
 只读审计。libgebt 侧：`src/system/beam_kernels.cpp`、`src/elements/beams.cpp`、`src/math/*`、对应头文件；上游：固定 commit `be5bd1b` 镜像 `.refsrc/kynema-fmb-be5bd1b-src/`（下文简写 `kn/`）。行号全部自 read 核对，旧报告未当作证据。符号：A 等价｜B 有意偏离·已论证｜C 未论证/疑似错误｜D 未移植｜E API 形态差异。

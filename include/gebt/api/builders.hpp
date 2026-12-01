@@ -16,7 +16,8 @@
 //     (beam_builder.hpp:168,178 `BeamInput input;`), so Build() is a pure function of the builder;
 //   * Build() is const and returns the interface by value (blade_interface_builder.hpp:49).
 //
-// WHAT THESE BUILDERS ADD OVER KYNEMA -- the three traps from docs/api_design.md:
+// WHAT THESE BUILDERS ADD OVER KYNEMA -- the three traps from the design notes
+// (docs/archive/api_design.md; current status in docs/abi_overview.md):
 //   TRAP 1  reference-line fitting. kynema fits the keypoints onto the GLL basis and derives each
 //           node's q0 from the fitted tangent (beam.cpp:86-125). libgebt's Beams::Build takes
 //           node positions and orientations as given, so today every caller hand-places 15 nodes

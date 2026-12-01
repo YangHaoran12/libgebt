@@ -1,7 +1,15 @@
+> **历史文档（已归档，2026-12-01）**：本文是 C ABI 的最初设计草案，写于实现之前，文中
+> "planned C ABI / the C ABI is a design" 等表述均已过时。
+> - **被谁取代**：handle 粒度、错误模型、数组布局与 Python 绑定的权威决策见
+>   [abi_overview.md](../abi_overview.md)；已实现的接口以 `include/gebt/gebt_c.h` 与
+>   `src/api/c_api.cpp` 为准。
+> - **保留原因**：记录了 v1 范围取舍（先梁与边界条件、气动留在 Python/Julia 侧）与验收思路，
+>   供回溯设计沿革；与权威文档冲突处一律以 abi_overview.md 为准。
+
 # libgebt public API design
 
 > **实现前必读**：C ABI 的最终决策（handle 粒度、错误模型、数组布局、Python 绑定）见
-> [abi_overview.md](abi_overview.md) 及其四份子备忘；本文是最初的设计草案，冲突处以决策记录为准。
+> [abi_overview.md](../abi_overview.md) 及其子备忘；本文是最初的设计草案，冲突处以决策记录为准。
 
 libgebt is a geometrically exact beam solver built in C++20 with Eigen 5.x as its
 only third-party dependency. The planned C ABI gives Python and Julia access to
@@ -76,11 +84,11 @@ design recorded by the [declaration check](api_compile_proof.txt).
 
 ## Acceptance
 
-- Reproduce the three load steps in the [cantilever fixture](../tests/cantilever.cpp)
+- Reproduce the three load steps in the [cantilever fixture](../../tests/cantilever.cpp)
   through the C ABI.
 - Supply a nonzero load on a shared node and reproduce the native assembly's
-  single application of that load. [Assembly regressions](../tests/model_check.cpp)
-- Use the one-step operation for the [curved-beam fixture](../tests/curved_bending.cpp),
+  single application of that load. [Assembly regressions](../../tests/model_check.cpp)
+- Use the one-step operation for the [curved-beam fixture](../../tests/curved_bending.cpp),
   with continuation controlled by the caller, and compare the full-load tip
   displacement.
 - Save state, perform a step, restore and repeat it. Compare node motion and

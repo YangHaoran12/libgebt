@@ -2,8 +2,12 @@
 
 > 上游 U = `/home/yhr/BYU/.refcode/.refsrc/kynema-fmb-be5bd1b-src/`（kynema-fmb `be5bd1b`）；libgebt L = `/home/yhr/BYU/.refcode/libgebt/`。判定：A 等价｜B 有意偏离·已论证｜C 未论证偏离·建议改回｜D 缺失｜E 自造。本次只读，未构建、未运行；"需实测"项为未运行代码的推断。
 
+> **状态更新（2026-12-01）**：本文写于 `api/` 层实现之前，文首"api/ 层是空壳"等结论已过时；
+> `gebt::api` 门面与 C ABI v1 均已实现并通过测试，当前状态见 [../abi_overview.md](../abi_overview.md) §2。
+> 下文保留写作时的审计证据，用于回溯。
+
 ## 结论摘要
-- [高] **api/ 层是空壳**：`api/*.hpp` 共 1274 行只有声明，`CMakeLists.txt:134-146` 的 `add_library(gebt …)` 只编 11 个 `src/*.cpp`（无 `src/api/`），`docs/api_compile_proof.txt` 自认 "Build() and Step() have no definitions"。因此"已对齐 kynema interface 层"不成立；当前可用 API 只有 `include/gebt/{model,elements,state,step,solver,system,math}`。
+- [高] **api/ 层是空壳**：`api/*.hpp` 共 1274 行只有声明，`CMakeLists.txt:134-146` 的 `add_library(gebt …)` 只编 11 个 `src/*.cpp`（无 `src/api/`），`docs/archive/api_compile_proof.txt` 自认 "Build() and Step() have no definitions"。因此"已对齐 kynema interface 层"不成立；当前可用 API 只有 `include/gebt/{model,elements,state,step,solver,system,math}`。
 - [高] 核心数据模型与上游**语义等价**：四元数一律 w-首（U `model/node.hpp:20,69-71` 用 `Eigen::Quaternion(w,x,y,z)`；L `math/types.hpp:14`）；每节点 6 dof、编号 `[tx,ty,tz,rx,ry,rz]`（U `dof_management/create_element_freedom_table.hpp:26-31` + `state/calculate_displacement.hpp:31-44`；L `model/model.hpp:91`）；`q_total = r (x) q0` 与 U `state/update_global_position.hpp:38-40` 一致（注意 U `model/node.hpp:70-71` 的 `DisplacedPosition` 用了相反的 `q0*u`，是上游自身不一致，L 未实现它）。
 - [高] **RotationControl 复合顺序错误**（会用错物理构型；另有待确认 #3 的 axis=0 静默欠约束）：U `constraints/calculate_rotation_control_constraint.hpp:95-100` 为 `R_t R_c^-1 R_b^-1`，L `src/solver/constraints.cpp:84-87` 算成 `R_t R_b^-1 R_c^-1`（注释却自称等号）。数值反证：取 `R_b`=绕 z 90°、`R_c`=绕 x 0.3 rad、`R_t=R_b R_c`，U 残差=0，L 残差 norm=0.4235 rad。上游 `test_rotating_beam.cpp:590`(Compound) 与 `test_rotor.cpp:286` 恰恰是基节点带方位角旋转的用例；L 自身测试 hub 均 `R_b=I`（`tests/prescribed_pitch_static.cpp:57-70`），故测不出。
 - [中] 约束旋转残差形态不同但零集同：U `AxialVectorOfMatrix` = sinθ·a（`math/matrix_operations.hpp:45`），L 用主轴 log = θ·a（`src/solver/constraints.cpp:29-42`）。收敛位移应一致，但残差尺度/迭代路径不同，且 U 在 θ=π 另有零解。

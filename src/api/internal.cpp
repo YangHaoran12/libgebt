@@ -595,7 +595,7 @@ FittedGeometry FitReferenceAxis(const BeamInput& input) {
         }
         geometry.tangents[node] /= norm;
         // kynema passes twist = 0 here on purpose: the reference twist is applied to the section
-        // matrices, never to q0 (docs/api_design.md trap 2).
+        // matrices, never to q0 (docs/archive/api_design.md trap 2).
         geometry.q0[node] = math::TangentTwistToQuaternion(geometry.tangents[node], 0.);
     }
     return geometry;

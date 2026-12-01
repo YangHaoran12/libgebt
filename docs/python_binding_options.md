@@ -1,11 +1,18 @@
 # Python 绑定方案
 
-范围：只决定 Python 侧绑定方式与落地路径，不改代码。**handle 分层、状态码与数组布局以 [abi_overview.md](abi_overview.md) 为准。**事实基线（本仓库 dev 分支实测）：`bindings/python/gebt.py` 38 行，只有 `CDLL` 查找器（`GEBT_LIB` → `build/libgebt.so` → `find_library("gebt")`，`gebt.py:14-27`），无 C 符号可用；`include/gebt/api/*` 共 1274 行、零实现（`nm -D libgebt.so` 中 `gebt::api` 符号数为 0）；`CMakeLists.txt` 有 `BUILD_SHARED_LIBS`（L16）但**无任何 `install()` 规则**，`project()` 无 `VERSION`（L2），生成的 SONAME 为无版本 `libgebt.so`，并有 81 个 `gebt::` C++ 符号与 Eigen 模板外泄；14 个 `xval/golden/*.tsv` 与 14 个 `tests/xval_*.cpp` 一一对应。
+范围：只决定 Python 侧绑定方式与落地路径，不改代码。**handle 分层、状态码与数组布局以 [abi_overview.md](abi_overview.md) 为准。**
+
+> **基线时点（数据采集于 2026-11-30）**：下文的"`api/` 零实现、无 C 符号、81 个 `gebt::` 符号外泄"
+> 是起草时实测的状态，选型结论（ctypes over C ABI）不因此改变。实现后：`gebt::api` 门面
+> （`src/api/`）与 C ABI v1（`include/gebt/gebt_c.h`、`src/api/c_api.cpp`）均已实现，`ctest`
+> 40/40；导出符号数与 `install()`/SONAME 状态已变化，打包时需重新统计，不沿用本文数字。
+
+**事实基线（2026-11-30 实测）：`bindings/python/gebt.py` 38 行，只有 `CDLL` 查找器（`GEBT_LIB` → `build/libgebt.so` → `find_library("gebt")`，`gebt.py:14-27`），无 C 符号可用；`include/gebt/api/*` 共 1274 行、零实现（`nm -D libgebt.so` 中 `gebt::api` 符号数为 0）；`CMakeLists.txt` 有 `BUILD_SHARED_LIBS`（L16）但**无任何 `install()` 规则**，`project()` 无 `VERSION`（L2），生成的 SONAME 为无版本 `libgebt.so`，并有 81 个 `gebt::` C++ 符号与 Eigen 模板外泄；14 个 `xval/golden/*.tsv` 与 14 个 `tests/xval_*.cpp` 一一对应。
 
 ## 结论
 
 - **v1 用 ctypes over 新的 C ABI**（`include/gebt/gebt_c.h`），纯 `.py` 包 + 预编译 `libgebt.so`；不引入 pybind11/nanobind/cffi 的任何构建期依赖。
-- C ABI 是本项目既定规划（`docs/api_design.md:29-39`、`README.md:5-7`）且是 Julia/第三方 C 驱动的唯一界面；它的成本**不属于** ctypes（pybind11 要么另写一套 C++ 绑定表面，要么最终仍包 C ABI）。
+- C ABI 是本项目既定规划（历史草案 `docs/archive/api_design.md`；决策见 `docs/abi_overview.md`；README intro）且是 Julia/第三方 C 驱动的唯一界面；它的成本**不属于** ctypes（pybind11 要么另写一套 C++ 绑定表面，要么最终仍包 C ABI）。
 - 开销不是决策因素：设每步 4 次调用（read_nodes、set_loads、step、一次结果/诊断读取），1e4 步；按 1–3 µs/次的假设 = 0.04–0.12 s，本机实测简单/指针参数调用 0.12–0.23 µs、128 KB bulk 写 2.9 µs，实测路径约 0.01–0.04 s——对比每步 0.1–1 ms 的求解（1e4 步共 1–10 s），占比 0.1%–4%。pybind11 每步省 ~0.4 µs，全 1e4 步只省 ~4 ms。
 - 性能靠**批量化 ABI**而非 FFI 选型：每步只做 3 次必要的 bulk 调用（read/set/step），输入数组直接传 numpy 指针，输出写进调用方预分配 `(N,32)` 数组，稳态零分配。
 - 错误策略：C ABI 全 `extern "C"` + 内部 `try/catch(...)`，返回状态码 + 线程局部 `last_error`；Python 侧映射为 `StatusError` 子类（同时继承 `ValueError`/`IndexError`/`RuntimeError`）。**Step 不收敛是物理结果不是错误**（`api/types.hpp:105-115` 的既定策略），返回 `StepResult`，默认不抛；`NotConvergedError` 只作 `strict=True` 的载体。
@@ -89,7 +96,7 @@ with gebt.Simulation(spec) as sim:           # __init__ == C++ Build()；显式�
 ## 与 kynema-fmb 的偏移
 
 - 事实：kynema-fmb 仓库（main）根目录只有 `src/ tests/ docs/ recipes/ cmake/` 等，**无 bindings/python、无 C 头**（GitHub API 核对）；其对外边界是 C++ `interfaces/`（`BladeInterface`/`BeamBuilder`），`NodeData` 是带构造函数与方法的 C++ struct（本项目 `include/gebt/api/node_data.hpp:42-63` 因同样理由也不可直接当 C struct），两者都不能跨语言直接用。
-- 本项目 `docs/api_design.md` 已把"Python/Julia 读运动→算载荷→写载荷→步进"定为 C ABI 的职责划分，所以**自建 C ABI 是设计取向**，不是与 kynema 的 parity 缺口；数值语义由 14 个 golden 保证（判据 `|Δ| ≤ atol + rtol|g|`，见 `xval/README.md`）。
+- 本项目 `docs/archive/api_design.md`（以及 `docs/abi_overview.md`）已把"Python/Julia 读运动→算载荷→写载荷→步进"定为 C ABI 的职责划分，所以**自建 C ABI 是设计取向**，不是与 kynema 的 parity 缺口；数值语义由 14 个 golden 保证（判据 `|Δ| ≤ atol + rtol|g|`，见 `xval/README.md`）。
 - 后果：Python 对象模型与 kynema 的 C++ 类不兼容——没有 `BladeInterface`/`Turbine` 镜像、没有 aero/controller/outputs（`docs/upstream_parity_audit.md:115-116` 的缺口），从 kynema 生态迁来的代码要重写驱动层而非换 import；但求解语义一致（同一 GEBT 离散、同一 generalized-alpha、同一约束形式）。
 - 收益：绑定不被 C++ 重构打破（PIMPL/内部头演进只动 api/ 实现）；Julia 与 Python 共用一份 ABI；轮子与 CPython 版本解耦；C ABI 可被 C/Fortran 直接 `dlopen`。
 - 风险与缓解：C ABI 会成为第二套公开表面 → 只做 `gebt::api` 的薄壳（同一校验、同一错误映射），并加"C ABI 与 api/ 同一 fixture 数值同源"回归；多体/aero 的能力缺口靠绑定层无法弥补，需保持文档明示。

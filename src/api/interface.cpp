@@ -58,7 +58,7 @@ struct BeamInterface::Impl {
     //---- SaveState() snapshot ------------------------------------------------------------------
     State state_save;
     std::vector<double> lambda_save;
-    std::vector<Constraint> constraints_save;  // prescribed boundary values (api_design.md)
+    std::vector<Constraint> constraints_save;  // prescribed boundary values (docs/archive/api_design.md)
     bool has_save{false};
 
     bool stepped{false};  // AddConstraint is illegal after the first step

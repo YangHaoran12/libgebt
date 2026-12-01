@@ -65,7 +65,7 @@ using Matrix6 = std::array<std::array<double, 6>, 6>;
 
 //------------------------------------------------------------------------------
 // Conventions, pinned once. Violating one of these is the most common way to get a wrong answer,
-// so they are stated here, restated in docs/api_design.md, and asserted in the compile proof.
+// so they are stated here, restated in docs/abi_overview.md, and asserted in the compile proof.
 //------------------------------------------------------------------------------
 //
 //  6-vector order   [axial, shear1, shear2, bend1, bend2, torsion]

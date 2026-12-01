@@ -1,8 +1,18 @@
-Compile proof for include/gebt/api/*.hpp  --  generated 2026-11-29
+=====================================================================
+历史记录（已归档，2026-12-01）：声明期的编译证明
+---------------------------------------------------------------------
+本文记录 include/gebt/api/*.hpp 只有声明、尚无 src/api/ 实现时的语法检查结果，
+用来证明 POD-at-the-boundary 约定可编译。
+当前状态：api 门面与 C ABI 均已实现（include/gebt/gebt_c.h、src/api/），
+本文不再描述当前接口；权威决策见 ../abi_overview.md。
+保留原因：保留最初的边界约束证据，供回溯设计沿革。
 =====================================================================
 
-Historical record for the earlier Input/Builder/Interface declarations.
-The current calling-boundary design and acceptance criteria are in api_design.md.
+Compile proof for include/gebt/api/*.hpp  --  generated 2026-11-29
+
+Historical record for the earlier Input/Builder/Interface declarations. The design draft
+it refers to is archived beside this file as api_design.md; current decisions are in
+../abi_overview.md.
 
 Command (as specified)
 ----------------------
