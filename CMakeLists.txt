@@ -133,6 +133,7 @@ endif()
 # ==============================================================================
 add_library(gebt
   src/api/builders.cpp
+  src/api/c_api.cpp
   src/api/inputs.cpp
   src/api/interface.cpp
   src/api/internal.cpp
@@ -398,6 +399,30 @@ add_test(NAME api_single_beam COMMAND gebt_api_single_beam)
 add_executable(gebt_api_constraints tests/api_constraints.cpp)
 target_link_libraries(gebt_api_constraints PRIVATE gebt)
 add_test(NAME api_constraints COMMAND gebt_api_constraints)
+
+# C ABI acceptance tests (include/gebt/gebt_c.h): the same dynamic_composite golden through the C
+# ABI, plus the error-code / handle-semantics contract.
+add_executable(gebt_capi_single_beam tests/capi_single_beam.cpp)
+target_link_libraries(gebt_capi_single_beam PRIVATE gebt)
+target_compile_definitions(gebt_capi_single_beam PRIVATE
+    GEBT_XVAL_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xval/golden")
+add_test(NAME capi_single_beam COMMAND gebt_capi_single_beam)
+
+add_executable(gebt_capi_contract tests/capi_contract.cpp)
+target_link_libraries(gebt_capi_contract PRIVATE gebt)
+add_test(NAME capi_contract COMMAND gebt_capi_contract)
+
+# The C header must compile as plain C11 (it is the only C-facing header in the project, and the
+# project itself is C++-only, so this test is what keeps it honest).
+find_program(GEBT_C_COMPILER NAMES gcc cc clang)
+if(GEBT_C_COMPILER)
+  add_test(NAME capi_header_c11
+           COMMAND ${GEBT_C_COMPILER} -std=c11 -fsyntax-only -Wall -Wextra
+                   -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                   -x c ${CMAKE_CURRENT_SOURCE_DIR}/include/gebt/gebt_c.h)
+else()
+  message(STATUS "libgebt: no C compiler found - capi_header_c11 test skipped")
+endif()
 
 add_executable(gebt_composite tests/composite_bending.cpp)
 target_link_libraries(gebt_composite PRIVATE gebt)

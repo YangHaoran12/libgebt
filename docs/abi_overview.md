@@ -4,6 +4,7 @@
 
 | # | 决策 | 结论 | 备忘 |
 |---|---|---|---|
+| D0 | v1 范围 | **梁 + 4 种约束**（Fixed / Prescribed / RigidJoint / RevoluteJoint）；Mass/Spring、RotationControl、3 行球铰、关节力矩留到 v1.1（因为 `gebt::api` 门面目前只覆盖 v1 范围）。 | [abi_array_layout.md](abi_array_layout.md) |
 | D1 | handle 粒度 | **两级 C ABI**：`gebt_model`（finalize 前可写、之后冻结）+ `gebt_system`（每次求解一份 State/Beams/λ/参数/存档，对 model 做深拷贝快照）。单对象只在绑定层：Python/Julia 的 `Simulation` 持有 model+system。 | [abi_handle_design.md](abi_handle_design.md) |
 | D2 | 错误模型 | **状态码 + per-handle last_error 两段式**；`0` 成功、`<0` 错误、`>0` 非错误状态；诊断回调只作日志，不作错误通道；异常绝不跨 C 边界（边界一处 `Guard` 转码）。 | [abi_error_model.md](abi_error_model.md) |
 | D3 | 数组/矩阵布局 | 6×6 **一律 36 个 double、行主序**（`m[6*行+列]`），不收 21 值；节点记录 **AoS**；批量接口 `(handle, T* buf, first, count, stride_bytes)`，`stride_bytes==0` 表示紧凑。 | [abi_array_layout.md](abi_array_layout.md) |
@@ -59,8 +60,6 @@ enum {
 | `gebt_node_data` | 264 B | `id(u64), position[7], displacement[7], velocity[6], acceleration[6], loads[6]`（共 32 double） |
 | `gebt_node_loads` | 48 B | `loads[6]`，全局系，赋值为 `SetLoads` 语义 |
 | `gebt_section_desc` | 592 B | header + `s` + 满 36 质量 + 满 36 刚度 |
-| `gebt_mass` | 296 B | `node(u64) + M_star[36]` |
-| `gebt_spring` | 32 B | `node0, node1(u64), stiffness, undeformed_length` |
 | `gebt_constraint` | 128 B | 见 arrays 文档；v1 的 `kind` 只含 Fixed/Prescribed/RigidJoint/RevoluteJoint |
 | `gebt_params` | — | `dynamic/static_load_bisection, dt, rho_inf, atol, rtol, max_iter, static_load_retries` |
 | `gebt_step_result` | — | `converged, iterations, solve_attempts, load_factor, linear_solve_failed, err_buf/err_cap/err_len` |
@@ -73,7 +72,7 @@ enum {
 ```c
 /* model：单线程构建；finalize 冻结 */
 gebt_model_create / destroy / clone
-gebt_model_add_node(s) / add_beam_element / add_mass_element / add_spring_element / add_constraint
+gebt_model_add_beam(desc) / add_constraint(desc)   /* v1：只有梁与 4 种约束 */
 gebt_model_set_gravity / num_nodes / num_constraint_dofs
 gebt_model_finalize
 
@@ -101,7 +100,18 @@ gebt_system_num_nodes / num_constraint_rows / time / time_step_index
 4. `gebt_system_get_nodes(buf, cap, n)` 的写法作废，统一为 `(out, first, count, stride_bytes)`，
    便于 numpy `arr[::k]` 直写。
 
-## 2. 实现顺序与工作量（估）
+## 2. 实现状态
+
+- **2026-12-01**：`gebt::api` 门面（v1：梁 + 4 种约束）已实现并验收：`ctest` 37/37，
+  facade 复现 `dynamic_composite` golden（5.3e-10），4 种约束与低层构造逐位一致。
+  下一步：C 头 + 薄壳（本文件第 1 节），再 Python ctypes。
+- **2026-12-01**：C ABI v1 已实现：`include/gebt/gebt_c.h` + `src/api/c_api.cpp`（两级 handle、
+  边界单点 `Guard` 异常转码、per-handle 两段式 `last_error`、`finalize` 冻结、system 独立构建与
+  约束重放）。`ctest` 40/40：`capi_single_beam` 经 C ABI 复现 `dynamic_composite` golden
+  （最差 5.33e-10），`capi_contract` 覆盖码表/冻结/多 system 独立/save-restore/4 种约束，
+  `capi_header_c11` 用 `gcc -std=c11 -fsyntax-only` 验证纯 C 头。下一步：Python ctypes。
+
+## 3. 实现顺序与工作量（估）
 
 1. **`gebt::api` facade 实现**（前置，~1000–1500 行）：`InterfaceBuilder::Build` → `BeamInterface::Impl`
    持有 Model/Beams/State/Sparsity/λ/参数/save；补齐声明到现有核心能力（RotationControl、3 行球铰、
