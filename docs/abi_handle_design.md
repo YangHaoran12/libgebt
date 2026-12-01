@@ -30,15 +30,19 @@
 | 未来扩展（输出/线性化/矩阵） | 输出可挂 handle（kynema 的 `Outputs` 就在 `BladeInterface`，`blade_interface.hpp:68`）；但两系统耦合或不同参数并行必须 clone | 输出/矩阵导出挂 `system_*`（`step::ExtractSystemMatrices` 已有，`step.hpp:37-38`），网格导出挂 `model_*`；多 run 输出天然分开 |
 | 内核语义贴合 | 需隐藏 Model，等于再造一个与内核不同粒度的对象；"finalize 后不可变"退化为调用约定 | 与 `Model::CreateSystem*` 同粒度；kynema 的 `CreateSystem` 本身也是按值快照，语义一致（见下节） |
 
-> **状态（2026-12-01）**：本节的 C 草案已在 `include/gebt/gebt_c.h` 中实现（v1，梁 + 4 种约束），
-> 实现细节与最终命名以 `docs/abi_overview.md` 与头文件为准；下面保留起草时的草案作对照。
+> **状态（2026-12-01，含同日类型修订）**：本节的 C 草案已在 `include/gebt/gebt_c.h` 中实现
+> （v1，梁 + 4 种约束），实现细节与最终命名以 `docs/abi_overview.md` 与头文件为准；下面保留
+> 起草时的草案作对照。**整型与命名以 `gebt_c.h` 为最终答案：所有结构体整型字段与函数整型参数
+> 一律 `size_t`，唯一例外是状态返回 `int`；v1 只承诺 64 位平台（`sizeof(size_t)==8`）**。草案
+> 代码块的整型已按此改写，结构体名也换成最终名字（`gebt_beam_input`/`gebt_section` 等）。
 
 ## 推荐方案与 C 草案
 
 ```c
-/* gebt_c.h —— 草案，非实现。返回值缓冲区由调用方提供，容量不足时返回长度要求。 */
-#define GEBT_ABI_VERSION 1u
-typedef struct { uint32_t struct_size; uint32_t abi_version; } gebt_header;
+/* gebt_c.h —— 草案（最终以 include/gebt/gebt_c.h 为准）。返回值缓冲区由调用方提供，容量不足时
+ * 返回长度要求。整型字段一律 size_t（状态返回 int）；v1 只承诺 64 位平台。 */
+#define GEBT_ABI_VERSION 0x00010000u
+typedef struct { size_t struct_size; size_t abi_version; } gebt_header;
 
 /* 状态码见 abi_overview.md / abi_error_model.md；冻结、只追加。 */
 typedef int gebt_status;   /* 0 成功；<0 错误；>0 非错误状态 */
@@ -50,26 +54,26 @@ typedef struct { double x0[3], q0[4], u0[3], qu0[4], v0[6], vd0[6], s; } gebt_no
 typedef struct { size_t id; double position[7], displacement[7], velocity[6],
                  acceleration[6], loads[6]; } gebt_node_data;                          /* v1 冻结 */
 typedef struct { gebt_header h; double s, mass[36], stiffness[36]; } gebt_section;
-typedef struct { gebt_header h; const uint32_t *node_ids; size_t n_nodes;
+typedef struct { gebt_header h; const size_t *node_ids; size_t n_nodes;
                  const gebt_section *sections; size_t n_sections;
                  const double *quad_xi_w; size_t n_qp; double mu[6]; } gebt_beam_element;
-typedef struct { gebt_header h; uint32_t node; const double *m6; } gebt_mass_element;
-typedef struct { gebt_header h; int kind; uint32_t node_a, node_b;   /* Fixed/Prescribed/Rigid/Rev */
+typedef struct { gebt_header h; size_t node; const double *m6; } gebt_mass_element;
+typedef struct { gebt_header h; size_t kind; size_t node_a, node_b;   /* Fixed/Prescribed/Rigid/Rev */
                  double offset[3], axis[3], prescribed_u[3], prescribed_q[4];
-                 int derive_offset; } gebt_constraint;
+                 size_t derive_offset; } gebt_constraint;
 typedef struct { gebt_header h; double gravity[3]; } gebt_model_opts;
-typedef struct { gebt_header h; int dynamic, static_load_bisection;  /* 1=step::Step, 0=SolveStep */
+typedef struct { gebt_header h; size_t dynamic, static_load_bisection;  /* 1=step::Step, 0=SolveStep */
                  double dt, rho_inf, atol, rtol; size_t max_iter, static_load_retries; } gebt_params;
-typedef struct { gebt_header h; int converged; size_t iterations, solve_attempts;
-                 double load_factor; double *err_buf; size_t err_cap, err_len; } gebt_step_result;
+typedef struct { gebt_header h; size_t converged; size_t iterations, solve_attempts;
+                 double load_factor; double *err_buf; size_t err_cap; size_t *err_len; } gebt_step_result;
 
 /* ---- model：单线程构建，finalize 后冻结 ---- */
 gebt_status gebt_model_create(const gebt_model_opts *, gebt_model **out);
-gebt_status gebt_model_add_node(gebt_model *, const gebt_node_input *, uint32_t *id);
+gebt_status gebt_model_add_node(gebt_model *, const gebt_node_input *, size_t *id);
 gebt_status gebt_model_add_beam_element(gebt_model *, const gebt_beam_element *);
 gebt_status gebt_model_add_mass_element(gebt_model *, const gebt_mass_element *);
-gebt_status gebt_model_add_spring_element(gebt_model *, uint32_t n0, uint32_t n1, double k, double l0);
-gebt_status gebt_model_add_constraint(gebt_model *, const gebt_constraint *, uint32_t *id, uint32_t *row);
+gebt_status gebt_model_add_spring_element(gebt_model *, size_t n0, size_t n1, double k, double l0);
+gebt_status gebt_model_add_constraint(gebt_model *, const gebt_constraint *, size_t *id, size_t *row);
 gebt_status gebt_model_finalize(gebt_model *);        /* layout+CSR 一次成型，可被 N 个 system 复用 */
 gebt_status gebt_model_clone(const gebt_model *, gebt_model **out);  /* 返回未 finalize 的可写副本（改 BC/拓扑后重 finalize） */
 gebt_status gebt_model_destroy(gebt_model *);         /* 不回收已建 system 的快照；NULL 安全 */
@@ -78,11 +82,11 @@ gebt_status gebt_model_destroy(gebt_model *);         /* 不回收已建 system 
 gebt_status gebt_system_create(const gebt_model *, const gebt_params *defaults, gebt_system **out);
 gebt_status gebt_system_step(gebt_system *, const gebt_params *override /*NULL=defaults*/,
                              gebt_step_result *);
-gebt_status gebt_system_set_node_load(gebt_system *, uint32_t node, const double loads[6]);
+gebt_status gebt_system_set_node_load(gebt_system *, size_t node, const double loads[6]);
 gebt_status gebt_system_get_node_states(const gebt_system *, gebt_node_data *out,
                                         size_t first, size_t count, size_t stride_bytes);
-gebt_status gebt_system_set_prescribed(gebt_system *, uint32_t constraint, const double u[7]);
-gebt_status gebt_system_set_control(gebt_system *, uint32_t constraint, double value);
+gebt_status gebt_system_set_prescribed(gebt_system *, size_t constraint, const double u[7]);
+gebt_status gebt_system_set_control(gebt_system *, size_t constraint, double value);
 gebt_status gebt_system_get_constraint_loads(const gebt_system *, double *buf, size_t cap, size_t *n);
 gebt_status gebt_system_save(gebt_system *);          /* 快照 State + λ；Step 内部二分不干扰它 */
 gebt_status gebt_system_restore(gebt_system *);

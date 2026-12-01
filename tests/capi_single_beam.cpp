@@ -113,22 +113,22 @@ int main() {
     // SetSectionRefinement(4) + GaussLegendre + WholeBeam.
     const double ref_s[2] = {0., 1.};
     const double ref_pts[6] = {0., 0., 0., kLength, 0., 0.};
-    gebt_section_desc sections[2] = {};
+    gebt_section sections[2] = {};
     for (int i = 0; i < 2; ++i) {
-        sections[i].h.struct_size = sizeof(gebt_section_desc);
+        sections[i].h.struct_size = sizeof(gebt_section);
         sections[i].h.abi_version = GEBT_ABI_VERSION;
         sections[i].s = static_cast<double>(i);
         sections[i].mass = MassMatrix();
         sections[i].stiffness = StiffnessMatrix();
     }
 
-    gebt_beam_desc beam{};
+    gebt_beam_input beam{};
     beam.h.struct_size = sizeof beam;
     beam.h.abi_version = GEBT_ABI_VERSION;
-    beam.element_order = kNodes - 1;
+    beam.element_order = static_cast<size_t>(kNodes - 1);
     beam.quadrature_rule = 0u;   // GaussLegendre
     beam.quadrature_style = 1u;  // WholeBeam
-    beam.section_refinement = kNodes - 1;
+    beam.section_refinement = static_cast<size_t>(kNodes - 1);
     beam.root_kind = 1u;  // Fixed root (a zero-displacement PrescribedBC)
     beam.root_position = IdentityPose();
     beam.ref_s = ref_s;
@@ -137,7 +137,7 @@ int main() {
     beam.sections = sections;
     beam.n_sections = 2;
 
-    uint32_t body = 12345u;
+    size_t body = 12345u;
     if (gebt_model_add_beam(model, &beam, &body) != GEBT_OK) {
         char text[GEBT_ERROR_MESSAGE_MAX];
         size_t length = 0;
@@ -168,12 +168,13 @@ int main() {
 
     // ---- the tip load, and only the tip load ----------------------------------------------
     const double tip_load[6] = {0., 0., kTipForce, 0., 0., 0.};
-    if (gebt_system_set_node_load(system, kNodes - 1, tip_load) != GEBT_OK) {
+    if (gebt_system_set_node_load(system, static_cast<size_t>(kNodes - 1), tip_load) != GEBT_OK) {
         return Fail("gebt_system_set_node_load failed");
     }
     {
         gebt_node_data nodes[kNodes];
-        if (gebt_system_get_node_states(system, nodes, 0, kNodes, 0) != GEBT_OK) {
+        if (gebt_system_get_node_states(system, nodes, 0u, static_cast<size_t>(kNodes), 0u) !=
+            GEBT_OK) {
             return Fail("gebt_system_get_node_states failed");
         }
         if (nodes[kNodes - 1].loads[2] != kTipForce) return Fail("tip load did not reach the tip");
@@ -221,7 +222,7 @@ int main() {
             history_length == 0u) {
             return Fail("gebt_step_result does not describe the dynamic step");
         }
-        if (static_cast<std::size_t>(result.iterations) > kMaxHistory) {
+        if (result.iterations > kMaxHistory) {
             return Fail("gebt_step_result.iterations exceeds the error-history capacity");
         }
         if (history_length <= kMaxHistory) {
@@ -234,7 +235,8 @@ int main() {
         }
 
         gebt_node_data tip{};
-        if (gebt_system_get_node_states(system, &tip, kNodes - 1, 1, 0) != GEBT_OK) {
+        if (gebt_system_get_node_states(system, &tip, static_cast<size_t>(kNodes - 1), 1u, 0u) !=
+            GEBT_OK) {
             return Fail("gebt_system_get_node_states failed mid-run");
         }
         std::vector<double> row(7);
@@ -254,7 +256,7 @@ int main() {
     }
 
     // ---- bookkeeping exposed through the C ABI ----------------------------------------------
-    if (gebt_system_time_step_index(system) != static_cast<uint64_t>(kNumSteps)) {
+    if (gebt_system_time_step_index(system) != static_cast<size_t>(kNumSteps)) {
         return Fail("time_step_index does not match the number of steps taken");
     }
     if (std::abs(gebt_system_time(system) - static_cast<double>(kNumSteps) * kTimeStep) > 1e-12) {

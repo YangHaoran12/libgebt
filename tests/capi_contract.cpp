@@ -126,10 +126,10 @@ gebt_params MakeParams(bool dynamic) {
 struct StraightBeam {
     double ref_s[2];
     double ref_pts[6];
-    gebt_section_desc sections[2];
-    gebt_beam_desc desc;
+    gebt_section sections[2];
+    gebt_beam_input desc;
 
-    StraightBeam(double length, uint64_t order, uint32_t root_kind, const gebt_pose& position) {
+    StraightBeam(double length, size_t order, size_t root_kind, const gebt_pose& position) {
         ref_s[0] = 0.;
         ref_s[1] = 1.;
         ref_pts[0] = 0.;
@@ -139,13 +139,13 @@ struct StraightBeam {
         ref_pts[4] = 0.;
         ref_pts[5] = 0.;
         for (int i = 0; i < 2; ++i) {
-            sections[i].h.struct_size = sizeof(gebt_section_desc);
+            sections[i].h.struct_size = sizeof(gebt_section);
             sections[i].h.abi_version = GEBT_ABI_VERSION;
             sections[i].s = static_cast<double>(i);
             sections[i].mass = MassMatrix();
             sections[i].stiffness = StiffnessMatrix();
         }
-        desc = gebt_beam_desc{};
+        desc = gebt_beam_input{};
         desc.h.struct_size = sizeof desc;
         desc.h.abi_version = GEBT_ABI_VERSION;
         desc.element_order = order;
@@ -166,10 +166,10 @@ struct StraightBeam {
     }
 };
 
-gebt_status AddStraightBeam(gebt_model* model, double length, uint64_t order, uint32_t root_kind,
-                            const gebt_pose& position, uint32_t* body = nullptr) {
+gebt_status AddStraightBeam(gebt_model* model, double length, size_t order, size_t root_kind,
+                            const gebt_pose& position, size_t* body = nullptr) {
     StraightBeam beam(length, order, root_kind, position);
-    uint32_t index = 0;
+    size_t index = 0;
     const gebt_status status = gebt_model_add_beam(model, &beam.desc, &index);
     if (body != nullptr) *body = index;
     return status;
@@ -225,7 +225,7 @@ gebt_status StepOnce(gebt_system* system, gebt_step_result* result) {
 
 // Builds a model with one straight beam at the given order/root kind, finalized, ready for systems.
 // Returns GEBT_OK and the model on success; any failure is returned as-is.
-gebt_status MakeSingleBeamModel(const gebt_params& params, uint64_t order, uint32_t root_kind,
+gebt_status MakeSingleBeamModel(const gebt_params& params, size_t order, size_t root_kind,
                                 Model& model, bool finalize = true) {
     if (gebt_model_create(&params, &model.handle) != GEBT_OK) return GEBT_INTERNAL;
     if (AddStraightBeam(model.handle, 10., order, root_kind, IdentityPose()) != GEBT_OK) {
@@ -241,7 +241,7 @@ gebt_status MakeSingleBeamModel(const gebt_params& params, uint64_t order, uint3
 void TestVersionAndLayout() {
     Section("version and frozen layout");
     CHECK(gebt_abi_version() == GEBT_ABI_VERSION);
-    CHECK(sizeof(gebt_header) == 8);
+    CHECK(sizeof(gebt_header) == 16);
     CHECK(sizeof(gebt_vec3) == 24);
     CHECK(sizeof(gebt_vec6) == 48);
     CHECK(sizeof(gebt_pose) == 56);
@@ -249,13 +249,17 @@ void TestVersionAndLayout() {
     CHECK(sizeof(gebt_node_input) == 216);
     CHECK(sizeof(gebt_node_data) == 264);
     CHECK(sizeof(gebt_node_loads) == 48);
-    CHECK(sizeof(gebt_section_desc) == 592);
-    CHECK(sizeof(gebt_constraint) == 128);
-    CHECK(sizeof(gebt_params) == 88);
-    CHECK(sizeof(gebt_beam_desc) == 336);
-    CHECK(sizeof(gebt_step_result) == 64);
+    CHECK(sizeof(gebt_section) == 600);
+    CHECK(sizeof(gebt_constraint) == 152);
+    CHECK(sizeof(gebt_params) == 96);
+    CHECK(sizeof(gebt_beam_input) == 352);
+    CHECK(sizeof(gebt_step_result) == 80);
+    CHECK(offsetof(gebt_node_data, id) == 0);
     CHECK(offsetof(gebt_node_data, loads) == 216);
-    CHECK(offsetof(gebt_constraint, prescribed_q) == 96);
+    CHECK(offsetof(gebt_beam_input, root_u) == 104);
+    CHECK(offsetof(gebt_beam_input, sections) == 336);
+    CHECK(offsetof(gebt_section, stiffness) == 312);
+    CHECK(offsetof(gebt_constraint, prescribed_q) == 120);
     gebt_matrix6 matrix{};
     matrix.m[1][2] = 42.;
     CHECK(gebt_matrix6_at(&matrix, 1, 2) == 42.);  // row major, m[row][col]
@@ -326,7 +330,7 @@ void TestErrorCodesAndFreeze() {
     {
         StraightBeam beam(10., 4, 1, IdentityPose());
         beam.desc.element_order = 0;
-        uint32_t body = 0;
+        size_t body = 0;
         CHECK(gebt_model_add_beam(model.handle, &beam.desc, &body) == GEBT_INVALID_ARGUMENT);
         const std::string message = ModelError(model.handle);
         CHECK(!message.empty());
@@ -364,19 +368,21 @@ void TestErrorCodesAndFreeze() {
     {
         StraightBeam beam(10., 4, 1, IdentityPose());
         beam.desc.quadrature_rule = 7u;
-        uint32_t body = 0;
+        size_t body = 0;
         CHECK(gebt_model_add_beam(model.handle, &beam.desc, &body) == GEBT_INVALID_ARGUMENT);
     }
     {
         StraightBeam beam(10., 4, 1, IdentityPose());
         beam.desc.n_ref = 1;
-        uint32_t body = 0;
+        size_t body = 0;
         CHECK(gebt_model_add_beam(model.handle, &beam.desc, &body) == GEBT_INVALID_ARGUMENT);
     }
     {
         gebt_constraint constraint{};
+        constraint.h.struct_size = sizeof constraint;
+        constraint.h.abi_version = GEBT_ABI_VERSION;
         constraint.kind = 9u;
-        uint64_t id = 0;
+        size_t id = 0;
         CHECK(gebt_model_add_constraint(model.handle, &constraint, &id) == GEBT_INVALID_ARGUMENT);
     }
     // out_of_range -> -2: the params setters reject a non-positive time step.
@@ -391,15 +397,17 @@ void TestErrorCodesAndFreeze() {
 
     // A valid beam, then a constraint naming a node that does not exist: reported by finalize as
     // an out-of-range error, and the model stays unfrozen.
-    uint32_t body = 0;
+    size_t body = 0;
     CHECK(AddStraightBeam(model.handle, 10., 4, 1, IdentityPose(), &body) == GEBT_OK);
     CHECK(body == 0u);
     {
         gebt_constraint constraint{};
+        constraint.h.struct_size = sizeof constraint;
+        constraint.h.abi_version = GEBT_ABI_VERSION;
         constraint.kind = 0u;  // Fixed
         constraint.node_a = 999u;
         constraint.derive_offset = 1u;
-        uint64_t id = 0;
+        size_t id = 0;
         CHECK(gebt_model_add_constraint(model.handle, &constraint, &id) == GEBT_OK);
         CHECK(id == 0u);
         CHECK(gebt_model_finalize(model.handle) == GEBT_OUT_OF_RANGE);
@@ -413,7 +421,7 @@ void TestErrorCodesAndFreeze() {
         Model degenerate;
         CHECK(gebt_model_create(nullptr, &degenerate.handle) == GEBT_OK);
         StraightBeam beam(0., 4, 1, IdentityPose());  // both keypoints at the origin
-        uint32_t body = 0;
+        size_t body = 0;
         CHECK(gebt_model_add_beam(degenerate.handle, &beam.desc, &body) == GEBT_OK);
         CHECK(gebt_model_finalize(degenerate.handle) == GEBT_INVALID_ARGUMENT);
         CHECK(ModelErrorLength(degenerate.handle) > 0u);
@@ -435,13 +443,15 @@ void TestErrorCodesAndFreeze() {
     CHECK(gebt_model_finalize(frozen.handle) == GEBT_OK);  // idempotent
     {
         StraightBeam beam(10., 4, 1, IdentityPose());
-        uint32_t second = 0;
+        size_t second = 0;
         CHECK(gebt_model_add_beam(frozen.handle, &beam.desc, &second) == GEBT_MODEL_FROZEN);
         CHECK(second == 0u);
         gebt_constraint constraint{};
+        constraint.h.struct_size = sizeof constraint;
+        constraint.h.abi_version = GEBT_ABI_VERSION;
         constraint.kind = 0u;
         constraint.node_a = 0u;
-        uint64_t id = 0;
+        size_t id = 0;
         CHECK(gebt_model_add_constraint(frozen.handle, &constraint, &id) == GEBT_MODEL_FROZEN);
         gebt_params params = MakeParams(true);
         CHECK(gebt_model_set_params(frozen.handle, &params) == GEBT_MODEL_FROZEN);
@@ -776,9 +786,11 @@ void TestFourConstraintKinds() {
     CHECK(AddStraightBeam(model.handle, 4., 3, 0, Pose(8., 2., 0.)) == GEBT_OK);          // rigid
 
     // Prescribed constraint on beam 1's root node (node 5).
-    uint64_t prescribed_id = 99u;
+    size_t prescribed_id = 99u;
     {
         gebt_constraint constraint{};
+        constraint.h.struct_size = sizeof constraint;
+        constraint.h.abi_version = GEBT_ABI_VERSION;
         constraint.kind = 1u;  // Prescribed
         constraint.derive_offset = 1u;
         constraint.node_a = 5u;
@@ -789,6 +801,8 @@ void TestFourConstraintKinds() {
     // RevoluteJoint: beam 0 tip (node 4) <- beam 2 root (node 10), hinge about global z.
     {
         gebt_constraint constraint{};
+        constraint.h.struct_size = sizeof constraint;
+        constraint.h.abi_version = GEBT_ABI_VERSION;
         constraint.kind = 3u;
         constraint.derive_offset = 1u;
         constraint.node_a = 4u;
@@ -796,18 +810,20 @@ void TestFourConstraintKinds() {
         constraint.axis.v[0] = 0.;
         constraint.axis.v[1] = 0.;
         constraint.axis.v[2] = 1.;
-        uint64_t id = 99u;
+        size_t id = 99u;
         CHECK(gebt_model_add_constraint(model.handle, &constraint, &id) == GEBT_OK);
         CHECK(id == 1u);
     }
     // RigidJoint: beam 1 tip (node 9) <- beam 3 root (node 14).
     {
         gebt_constraint constraint{};
+        constraint.h.struct_size = sizeof constraint;
+        constraint.h.abi_version = GEBT_ABI_VERSION;
         constraint.kind = 2u;
         constraint.derive_offset = 1u;
         constraint.node_a = 9u;
         constraint.node_b = 14u;
-        uint64_t id = 99u;
+        size_t id = 99u;
         CHECK(gebt_model_add_constraint(model.handle, &constraint, &id) == GEBT_OK);
         CHECK(id == 2u);
     }

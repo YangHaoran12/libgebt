@@ -7,7 +7,7 @@
 | D0 | v1 范围 | **梁 + 4 种约束**（Fixed / Prescribed / RigidJoint / RevoluteJoint）；Mass/Spring、RotationControl、3 行球铰、关节力矩留到 v1.1（因为 `gebt::api` 门面目前只覆盖 v1 范围）。 | [abi_array_layout.md](abi_array_layout.md) |
 | D1 | handle 粒度 | **两级 C ABI**：`gebt_model`（finalize 前可写、之后冻结）+ `gebt_system`（每次求解一份 State/Beams/λ/参数/存档，对 model 做深拷贝快照）。单对象只在绑定层：Python/Julia 的 `Simulation` 持有 model+system。 | [abi_handle_design.md](abi_handle_design.md) |
 | D2 | 错误模型 | **状态码 + per-handle last_error 两段式**；`0` 成功、`<0` 错误、`>0` 非错误状态；诊断回调只作日志，不作错误通道；异常绝不跨 C 边界（边界一处 `Guard` 转码）。 | [abi_error_model.md](abi_error_model.md) |
-| D3 | 数组/矩阵布局 | 6×6 **一律 36 个 double、行主序**（`m[6*行+列]`），不收 21 值；节点记录 **AoS**；批量接口 `(handle, T* buf, first, count, stride_bytes)`，`stride_bytes==0` 表示紧凑。 | [abi_array_layout.md](abi_array_layout.md) |
+| D3 | 数组/矩阵布局与整型 | 6×6 **一律 36 个 double、行主序**（`m[6*行+列]`），不收 21 值；节点记录 **AoS**；批量接口 `(handle, T* buf, first, count, stride_bytes)`，`stride_bytes==0` 表示紧凑。**整型字段一律 `size_t`，状态返回 `int`；v1 只承诺 64 位平台**（`sizeof(size_t)==8`，别无其他整型宽度）。 | [abi_array_layout.md](abi_array_layout.md) |
 | D4 | Python 绑定 | **ctypes over C ABI**（零构建依赖、与既有 `bindings/python/gebt.py` 一致、Julia 复用同一 ABI）；热点需 profile 证明后再加 cffi/pybind11 快路径包同一 ABI。 | [python_binding_options.md](python_binding_options.md) |
 
 两处**有意偏离 kynema-fmb** 的数值/公式选择（不在 ABI 层，但会影响对比方式）见
@@ -46,23 +46,27 @@ enum {
 ```
 
 `-1..-8` 与 `+1` 永不变义、不复用；新错误从 `-9` 起追加，新非错误状态从 `+2` 起追加。
-`gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（0x00010000）；跨界描述符首字段
-`uint32_t struct_size; uint32_t abi_version;`，字段只追加。
+`gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（0x00010000），返回类型 `size_t`；跨界描述符首字段
+`size_t struct_size; size_t abi_version;`（16 B），字段只追加。
 
 ### 结构体（v1 冻结）
 
 | 类型 | 大小 | 说明 |
 |---|---|---|
-| `gebt_header` | 8 B | `struct_size, abi_version`，仅描述符使用 |
+| `gebt_header` | 16 B | `size_t struct_size, size_t abi_version`，仅描述符使用 |
 | `gebt_pose` | 56 B | `[x,y,z,qw,qx,qy,qz]`，q 为 w 首 |
 | `gebt_matrix6` | 288 B | `double m[6][6]`，行主序 `m[行][列]` |
 | `gebt_node_input` | 216 B | `x0[7], u0[7], v0[6], vd0[6], s` |
-| `gebt_node_data` | 264 B | `id(u64), position[7], displacement[7], velocity[6], acceleration[6], loads[6]`（共 32 double） |
+| `gebt_node_data` | 264 B | `id(size_t), position[7], displacement[7], velocity[6], acceleration[6], loads[6]`（共 32 double） |
 | `gebt_node_loads` | 48 B | `loads[6]`，全局系，赋值为 `SetLoads` 语义 |
-| `gebt_section_desc` | 592 B | header + `s` + 满 36 质量 + 满 36 刚度 |
-| `gebt_constraint` | 128 B | 见 arrays 文档；v1 的 `kind` 只含 Fixed/Prescribed/RigidJoint/RevoluteJoint |
-| `gebt_params` | — | `dynamic/static_load_bisection, dt, rho_inf, atol, rtol, max_iter, static_load_retries` |
-| `gebt_step_result` | — | `converged, iterations, solve_attempts, load_factor, linear_solve_failed, err_buf/err_cap/err_len` |
+| `gebt_section` | 600 B | header + `s` + 满 36 质量 + 满 36 刚度 |
+| `gebt_beam_input` | 352 B | header + 引用轴/截面/求积/阻尼/根边界（逐字段 offset 见 arrays 文档） |
+| `gebt_constraint` | 152 B | header + 约束定义；v1 的 `kind` 只含 Fixed/Prescribed/RigidJoint/RevoluteJoint |
+| `gebt_params` | 96 B | `dynamic/static_load_bisection, dt, rho_inf, atol, rtol, max_iter, static_load_retries` |
+| `gebt_step_result` | 80 B | `converged, iterations, solve_attempts, load_factor, linear_solve_failed, err_buf/err_cap/err_len` |
+
+所有整型字段都是 `size_t`（尺寸因此按 64 位 `size_t` 计；v1 不承诺 32 位平台），函数状态返回值是
+`int`。
 
 **行主序**：`gebt_matrix6` 与 `api::Matrix6`（行主序嵌套 array）可 memcpy；`api::Matrix6 → Eigen Mat6`
 必须显式转置一次（Eigen 默认列主序）。转换只发生在 `gebt::api` 边界。
@@ -72,16 +76,17 @@ enum {
 ```c
 /* model：单线程构建；finalize 冻结 */
 gebt_model_create / destroy / clone
-gebt_model_add_beam(desc) / add_constraint(desc)   /* v1：只有梁与 4 种约束 */
+gebt_model_add_beam(desc, size_t* body) / add_constraint(desc, size_t* id)
+                                                    /* v1：只有梁与 4 种约束 */
 gebt_model_set_gravity / num_nodes / num_constraint_dofs
 gebt_model_finalize
 
 /* system：每次求解一份；可由同一 model 建多个，互不共享 */
 gebt_system_create / destroy
 gebt_system_step
-gebt_system_set_node_load / set_node_loads / add_node_loads
+gebt_system_set_node_load / set_node_loads / add_node_loads   /* node/id 均为 size_t */
 gebt_system_get_node_states            /* (out, first, count, stride_bytes) */
-gebt_system_set_prescribed             /* 按约束 id 更新 u[7] */
+gebt_system_set_prescribed             /* 按约束 id(size_t) 更新 u[7] */
 gebt_system_set_control                /* revolute 力矩 / rotation-control 角度，per-system */
 gebt_system_get_constraint_loads
 gebt_system_save / restore
@@ -105,6 +110,11 @@ gebt_system_num_nodes / num_constraint_rows / time / time_step_index
 - **2026-12-01**：`gebt::api` 门面（v1：梁 + 4 种约束）已实现并验收：`ctest` 37/37，
   facade 复现 `dynamic_composite` golden（5.3e-10），4 种约束与低层构造逐位一致。
   下一步：C 头 + 薄壳（本文件第 1 节），再 Python ctypes。
+- **2026-12-01 修订**：C ABI 整型统一为 `size_t`（状态仍是 `int`），描述符类型名去掉后缀
+  （`gebt_beam_input`/`gebt_section`），删除为凑固定布局而加的 `reserved` 字段；v1 只承诺 64 位
+  平台。尺寸随之重算：`gebt_header` 16、`gebt_section` 600、`gebt_beam_input` 352、`gebt_params`
+  96、`gebt_step_result` 80、`gebt_constraint` 152（`gebt_constraint` 同时补上版本头）；
+  `_Static_assert`/`static_assert`、两个 capi 测试与四份设计文档已同步，`ctest` 40/40。
 - **2026-12-01**：C ABI v1 已实现：`include/gebt/gebt_c.h` + `src/api/c_api.cpp`（两级 handle、
   边界单点 `Guard` 异常转码、per-handle 两段式 `last_error`、`finalize` 冻结、system 独立构建与
   约束重放）。`ctest` 40/40：`capi_single_beam` 经 C ABI 复现 `dynamic_composite` golden

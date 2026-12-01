@@ -34,11 +34,11 @@
  *
  *     gebt_model* model = NULL;
  *     if (gebt_model_create(&params, &model) != GEBT_OK) { ... }
- *     gebt_beam_desc beam = {0};
+ *     gebt_beam_input beam = {0};
  *     beam.h.struct_size = sizeof beam;
  *     beam.h.abi_version = GEBT_ABI_VERSION;
  *     ...
- *     uint32_t body = 0;
+ *     size_t body = 0;
  *     if (gebt_model_add_beam(model, &beam, &body) != GEBT_OK) { ... }
  *     if (gebt_model_finalize(model) != GEBT_OK) { ... }
  *
@@ -100,6 +100,25 @@
  * handles created from the same model are independent and may be stepped concurrently.
  *
  * ---------------------------------------------------------------------------------------------
+ * INTEGER TYPES / PLATFORM (v1)
+ * ---------------------------------------------------------------------------------------------
+ *   There is exactly one integer type on this surface: every integer FIELD of every struct is
+ *   `size_t`, and every integer argument / out-parameter of every function is `size_t` (ids,
+ *   counts, enum-like selectors, iteration counters, capacities). Nothing else is mixed in: no
+ *   uint32_t, no uint64_t, no int fields. Sizes, indices and counts are what these fields hold, so
+ *   malloc/offsetof/vector::size all agree with the ABI without casts.
+ *
+ *   The one deliberate exception is the STATUS of a call: `gebt_status` is a plain C `int`
+ *   (0 == success, < 0 == error, > 0 == non-error status). The error model depends on signedness
+ *   and must stay that way; see ERROR MODEL below.
+ *
+ *   Consequence: the layout depends on the width of size_t. ABI v1 is therefore frozen for
+ *   64-bit platforms only (sizeof(size_t) == 8, i.e. LP64/LLP64). The header refuses to compile
+ *   where that does not hold (static assertion at the bottom; the library asserts the same in
+ *   src/api/c_api.cpp). There is no 32-bit variant of ABI v1, and adding one would be an ABI
+ *   version bump, not a layout tweak.
+ *
+ * ---------------------------------------------------------------------------------------------
  * VERSIONING / LAYOUT FREEZE
  * ---------------------------------------------------------------------------------------------
  *   GEBT_ABI_VERSION 0x00010000. Descriptor structs start with gebt_header {struct_size,
@@ -107,17 +126,17 @@
  *   rejects a descriptor whose abi_version differs or whose struct_size is smaller than the
  *   version-1 size. New fields may only be appended at the tail.
  *
- *   Bulk record types (gebt_node_input / gebt_node_data / gebt_node_loads / gebt_constraint) carry
- *   NO version header: their layout is frozen for ABI v1; extending them means a new struct plus a
- *   new function name, never an in-place change.
+ *   Bulk record types (gebt_node_input / gebt_node_data / gebt_node_loads) carry NO version
+ *   header: their layout is frozen for ABI v1; extending them means a new struct plus a new
+ *   function name, never an in-place change. The single-constraint descriptor (gebt_constraint)
+ *   DOES carry a gebt_header, like the other descriptors.
  *
- *   All structures below are 8-byte aligned with no implicit padding. The pointer-bearing
- *   descriptors (gebt_beam_desc, gebt_step_result) are pointer-width dependent; ABI v1 is frozen
- *   for 64-bit hosts. Static assertions near the bottom of this header pin the sizes.
+ *   All structures below are 8-byte aligned with no implicit padding. Every integer field is
+ *   size_t and v1 requires a 64-bit host, so the sizes are unconditional (they do not depend on
+ *   pointer width beyond that requirement). Static assertions near the bottom pin the sizes.
  * ============================================================================================= */
 
 #include <stddef.h>
-#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -130,7 +149,7 @@ extern "C" {
 #define GEBT_ABI_VERSION 0x00010000u
 
 /** Return the ABI version this library was compiled against: always GEBT_ABI_VERSION. */
-uint32_t gebt_abi_version(void);
+size_t gebt_abi_version(void);
 
 /**
  * Status code. Always a plain C `int`: `0` success, `< 0` error, `> 0` non-error status. The
@@ -152,8 +171,9 @@ enum {
                                         handle, model not finalized, restore without save) */
     GEBT_SIZE_MISMATCH = -4,       /**< caller buffer too small (message truncated, array too
                                         short); the required length is reported */
-    GEBT_LINEAR_SOLVE_FAILED = -5, /**< reserved: a linear solve failed; v1 reports it through
-                                        gebt_step_result.linear_solve_failed */
+    GEBT_LINEAR_SOLVE_FAILED = -5, /**< reserved: a linear solve failed. v1 has no reliable signal
+                                        for it (gebt_step_result.linear_solve_failed is always 0:
+                                        the C++ facade does not expose the factorization flag yet) */
     GEBT_OOM = -6,                 /**< std::bad_alloc (out of memory) */
     GEBT_INTERNAL = -7,            /**< unexpected internal exception */
     GEBT_MODEL_FROZEN = -8         /**< model_add_* after a successful gebt_model_finalize() */
@@ -166,10 +186,10 @@ enum {
  * Descriptor / value structs
  * ------------------------------------------------------------------------------------------- */
 
-/** Version header for descriptor structs. First field of every descriptor. */
+/** Version header for descriptor structs. First field of every descriptor. 16 B. */
 typedef struct {
-    uint32_t struct_size; /**< sizeof(the enclosing struct); filled by the caller */
-    uint32_t abi_version; /**< GEBT_ABI_VERSION; filled by the caller */
+    size_t struct_size; /**< @0 sizeof(the enclosing struct); filled by the caller */
+    size_t abi_version; /**< @8 GEBT_ABI_VERSION; filled by the caller */
 } gebt_header;
 
 /** 3-vector: position, direction, or offset. 24 B. */
@@ -200,7 +220,7 @@ static __inline double gebt_matrix6_at(const gebt_matrix6* matrix, int row, int 
 /**
  * One node of a beam's initial displacement field. 216 B.
  *
- * v1 beam construction (gebt_beam_desc) derives every node from the reference axis, so this
+ * v1 beam construction (gebt_beam_input) derives every node from the reference axis, so this
  * struct is not consumed by any v1 entry point; it is declared because it is part of the frozen
  * v1 layout and is the record a future explicit node-batch entry point will take.
  */
@@ -216,7 +236,7 @@ typedef struct {
  * One node of state output. 264 B. Written by gebt_system_get_node_states().
  */
 typedef struct {
-    uint64_t id;             /**< @0   node index (fixed 8 bytes, not size_t) */
+    size_t id;               /**< @0   node index */
     gebt_pose position;      /**< @8   global absolute pose [x, y, z, qw, qx, qy, qz] */
     gebt_pose displacement;  /**< @64  displacement + rotation relative to the reference, w first */
     double velocity[6];      /**< @120 */
@@ -233,100 +253,97 @@ typedef struct {
 } gebt_node_loads;
 
 /**
- * One user section: material-frame 6x6 mass (per unit length) and stiffness matrices at s. 592 B.
- * Supplied through gebt_beam_desc; v1 has no separate add-section entry point.
+ * One user section: material-frame 6x6 mass (per unit length) and stiffness matrices at s. 600 B.
+ * Supplied through gebt_beam_input; v1 has no separate add-section entry point.
  */
 typedef struct {
-    gebt_header h;          /**< @0   struct_size = 592, abi_version = GEBT_ABI_VERSION */
-    double s;               /**< @8   parametric location in [0, 1] */
-    gebt_matrix6 mass;      /**< @16  M*, material frame, per unit length */
-    gebt_matrix6 stiffness; /**< @304 C*, material frame */
-} gebt_section_desc;
+    gebt_header h;          /**< @0   struct_size = 600, abi_version = GEBT_ABI_VERSION */
+    double s;               /**< @16  parametric location in [0, 1] */
+    gebt_matrix6 mass;      /**< @24  M*, material frame, per unit length */
+    gebt_matrix6 stiffness; /**< @312 C*, material frame */
+} gebt_section;
 
 /**
  * One beam body. Describes the reference axis (sparse keypoints are fitted by the library), the
- * sections, the quadrature, Stiffness-proportional damping and the root boundary condition.
- * 336 B (64-bit).
+ * sections, the quadrature, stiffness-proportional damping and the root boundary condition.
+ * 352 B.
  */
 typedef struct {
-    gebt_header h;                /**< @0   struct_size = 336, abi_version = GEBT_ABI_VERSION */
+    gebt_header h;                /**< @0   struct_size = 352, abi_version = GEBT_ABI_VERSION */
 
-    uint64_t element_order;       /**< @8   spectral order p -> p + 1 nodes; must be >= 1 */
+    size_t element_order;         /**< @16  spectral order p -> p + 1 nodes; must be >= 1 */
 
-    uint32_t quadrature_rule;     /**< @16  0 = GaussLegendre, 1 = GaussLobatto */
-    uint32_t quadrature_style;    /**< @20  0 = Segmented, 1 = WholeBeam */
+    size_t quadrature_rule;       /**< @24  0 = GaussLegendre, 1 = GaussLobatto */
+    size_t quadrature_style;      /**< @32  0 = Segmented, 1 = WholeBeam */
 
-    uint64_t section_refinement;  /**< @24  extra quadrature points between user sections */
+    size_t section_refinement;    /**< @40  extra quadrature points between user sections */
 
-    double mu[6];                 /**< @32  stiffness-proportional damping coefficients */
+    double mu[6];                 /**< @48  stiffness-proportional damping coefficients */
 
-    uint32_t root_kind;           /**< @80  0 = Free, 1 = Fixed, 2 = Prescribed */
-    uint32_t reserved;            /**< @84  reserved for future use; set to 0 (explicit padding so
-                                       the layout is packed) */
+    size_t root_kind;             /**< @96  0 = Free, 1 = Fixed, 2 = Prescribed */
 
-    gebt_pose root_u;             /**< @88  root_kind == 2: enforced root displacement
+    gebt_pose root_u;             /**< @104 root_kind == 2: enforced root displacement
                                        [dx, dy, dz, qw, qx, qy, qz]; identity == clamped */
-    gebt_pose root_position;      /**< @144 whole-beam placement: translate + rotate the fitted
+    gebt_pose root_position;      /**< @160 whole-beam placement: translate + rotate the fitted
                                        reference line; [x, y, z, qw, qx, qy, qz] */
-    gebt_vec6 root_velocity;      /**< @200 initial root velocity [vx, vy, vz, wx, wy, wz] */
-    gebt_vec6 root_acceleration;  /**< @248 initial root acceleration [ax, ay, az, ax, ay, az] */
+    gebt_vec6 root_velocity;      /**< @216 initial root velocity [vx, vy, vz, wx, wy, wz] */
+    gebt_vec6 root_acceleration;  /**< @264 initial root acceleration [ax, ay, az, ax, ay, az] */
 
-    const double* ref_s;          /**< @296 n_ref parametric keypoint locations, non-decreasing,
+    const double* ref_s;          /**< @312 n_ref parametric keypoint locations, non-decreasing,
                                        first 0, last 1 */
-    const double* ref_pts;        /**< @304 n_ref * 3 global keypoint coordinates (x, y, z) */
-    uint64_t n_ref;               /**< @312 number of reference-axis keypoints; must be >= 2 */
+    const double* ref_pts;        /**< @320 n_ref * 3 global keypoint coordinates (x, y, z) */
+    size_t n_ref;                 /**< @328 number of reference-axis keypoints; must be >= 2 */
 
-    const gebt_section_desc* sections; /**< @320 n_sections section descriptors, s strictly
-                                             ascending */
-    uint64_t n_sections;          /**< @328 number of sections; must be >= 1 */
-} gebt_beam_desc;
+    const gebt_section* sections; /**< @336 n_sections section descriptors, s strictly
+                                       ascending */
+    size_t n_sections;            /**< @344 number of sections; must be >= 1 */
+} gebt_beam_input;
 
 /**
- * Solver / analysis parameters. 88 B.
+ * Solver / analysis parameters. 96 B.
  *
  * v1 applies these to a model (gebt_model_create / gebt_model_set_params) before
  * gebt_model_finalize; every system created from that model snapshots them.
  */
 typedef struct {
-    gebt_header h;                /**< @0  struct_size = 88, abi_version = GEBT_ABI_VERSION */
-    uint32_t dynamic;             /**< @8  0 = static (quasi-static) solve, nonzero = dynamic
-                                       (generalized-alpha) solve */
-    uint32_t reserved;            /**< @12 reserved for future use; set to 0 (explicit padding so
-                                       the layout is packed) */
-    double dt;                    /**< @16 time step, seconds; must be finite and > 0 */
-    double rho_inf;               /**< @24 generalized-alpha damping parameter in [0, 1] */
-    double atol;                  /**< @32 absolute convergence tolerance, >= 0 */
-    double rtol;                  /**< @40 relative convergence tolerance, >= 0 */
-    uint64_t max_iter;            /**< @48 maximum Newton iterations per step */
-    uint64_t static_load_retries; /**< @56 static load-bisection attempts; must be >= 1 */
-    gebt_vec3 gravity;            /**< @64 gravity vector, m/s^2 (default zero) */
+    gebt_header h;               /**< @0  struct_size = 96, abi_version = GEBT_ABI_VERSION */
+    size_t dynamic;              /**< @16 0 = static (quasi-static) solve, nonzero = dynamic
+                                      (generalized-alpha) solve */
+    double dt;                   /**< @24 time step, seconds; must be finite and > 0 */
+    double rho_inf;              /**< @32 generalized-alpha damping parameter in [0, 1] */
+    double atol;                 /**< @40 absolute convergence tolerance, >= 0 */
+    double rtol;                 /**< @48 relative convergence tolerance, >= 0 */
+    size_t max_iter;             /**< @56 maximum Newton iterations per step */
+    size_t static_load_retries;  /**< @64 static load-bisection attempts; must be >= 1 */
+    gebt_vec3 gravity;           /**< @72 gravity vector, m/s^2 (default zero) */
 } gebt_params;
 
 /**
- * Result of the most recent gebt_system_step(). 64 B (64-bit).
+ * Result of the most recent gebt_system_step(). 80 B.
  *
  * The caller fills h.struct_size = sizeof(gebt_step_result) and h.abi_version = GEBT_ABI_VERSION.
  * `converged == 0` is a PHYSICAL outcome, not an error: the call still returns GEBT_OK.
  */
 typedef struct {
-    gebt_header h;                /**< @0  struct_size = 64, abi_version = GEBT_ABI_VERSION */
-    uint32_t converged;           /**< @8  1 = converged at full load, 0 = not converged */
-    uint32_t linear_solve_failed; /**< @12 v1: always 0 -- the C++ facade does not expose the
-                                       linear-solve status (see docs/abi_overview.md) */
-    uint64_t iterations;          /**< @16 Newton iterations of the last attempt */
-    uint64_t solve_attempts;      /**< @24 number of Newton solves attempted by the static
-                                       bisection (always 1 for a dynamic step) */
-    double load_factor;           /**< @32 load factor the returned state corresponds to (1.0 on
-                                       success) */
-    double* err_buf;              /**< @40 caller buffer for the convergence-error history; may be
-                                       NULL to query only */
-    uint64_t err_cap;             /**< @48 capacity of err_buf in doubles */
-    uint64_t* err_len;            /**< @56 receives the full number of convergence-error entries;
-                                       may be NULL */
+    gebt_header h;               /**< @0  struct_size = 80, abi_version = GEBT_ABI_VERSION */
+    size_t converged;            /**< @16 1 = converged at full load, 0 = not converged */
+    size_t linear_solve_failed;  /**< @24 v1: always 0 -- the C++ facade does not expose the
+                                      linear-solve status (see docs/abi_overview.md) */
+    size_t iterations;           /**< @32 Newton iterations of the last attempt */
+    size_t solve_attempts;       /**< @40 number of Newton solves attempted by the static
+                                      bisection (always 1 for a dynamic step) */
+    double load_factor;          /**< @48 load factor the returned state corresponds to (1.0 on
+                                      success) */
+    double* err_buf;             /**< @56 caller buffer for the convergence-error history; may be
+                                      NULL to query only */
+    size_t err_cap;              /**< @64 capacity of err_buf in doubles */
+    size_t* err_len;             /**< @72 receives the full number of convergence-error entries;
+                                      may be NULL */
 } gebt_step_result;
 
 /**
- * One constraint. 128 B. Bulk record: no version header (see the freeze rules above).
+ * One constraint. 152 B. Descriptor: carries the gebt_header like the other descriptors (the
+ * header is validated by gebt_model_add_constraint).
  *
  * kind 0 = Fixed, 1 = Prescribed, 2 = RigidJoint, 3 = RevoluteJoint.
  *
@@ -337,19 +354,19 @@ typedef struct {
  *                       node's reference frame (need not be normalised); X0 is derived the same
  *                       way.
  *
- * All members are 8-byte aligned, so there is no padding and the layout is identical on 32- and
- * 64-bit hosts (no pointers here).
+ * All members are 8-byte aligned, so there is no padding.
  */
 typedef struct {
-    uint32_t kind;             /**< @0   0..3 */
-    uint32_t derive_offset;    /**< @4   nonzero (default) = derive X0 from reference geometry,
+    gebt_header h;             /**< @0    struct_size = 152, abi_version = GEBT_ABI_VERSION */
+    size_t kind;               /**< @16   0..3 */
+    size_t derive_offset;      /**< @24   nonzero (default) = derive X0 from reference geometry,
                                     0 = use `offset` verbatim */
-    uint64_t node_a;           /**< @8   Fixed/Prescribed node; joint base node */
-    uint64_t node_b;           /**< @16  joint target node (ignored for Fixed/Prescribed) */
-    gebt_vec3 offset;          /**< @24  global-frame reference offset X0 */
-    gebt_vec3 axis;            /**< @48  hinge axis, base node reference frame */
-    gebt_vec3 prescribed_u;    /**< @72  Prescribed: enforced relative displacement */
-    double prescribed_q[4];    /**< @96  Prescribed: enforced relative rotation, [w, x, y, z] */
+    size_t node_a;             /**< @32   Fixed/Prescribed node; joint base node */
+    size_t node_b;             /**< @40   joint target node (ignored for Fixed/Prescribed) */
+    gebt_vec3 offset;          /**< @48   global-frame reference offset X0 */
+    gebt_vec3 axis;            /**< @72   hinge axis, base node reference frame */
+    gebt_vec3 prescribed_u;    /**< @96   Prescribed: enforced relative displacement */
+    double prescribed_q[4];    /**< @120  Prescribed: enforced relative rotation, [w, x, y, z] */
 } gebt_constraint;
 
 /* ---------------------------------------------------------------------------------------------
@@ -396,22 +413,29 @@ gebt_status gebt_model_set_gravity(gebt_model* model, const gebt_vec3* gravity);
 /**
  * Appends one beam body (bodies must be added in order).
  *
+ * @param desc the beam descriptor; h.struct_size = sizeof(gebt_beam_input) and
+ *             h.abi_version = GEBT_ABI_VERSION are required.
  * @param body receives the body index (0-based, in add order).
  * @return GEBT_OK, GEBT_INVALID_ARGUMENT (malformed descriptor: element_order 0, < 2 reference
  *         points, no sections, unknown enum value, NULL array pointer), GEBT_MODEL_FROZEN.
  */
-gebt_status gebt_model_add_beam(gebt_model* model, const gebt_beam_desc* desc, uint32_t* body);
+gebt_status gebt_model_add_beam(gebt_model* model, const gebt_beam_input* desc,
+                                size_t* body);
 
 /**
  * Appends one constraint. Node ids refer to the full model numbering, which is only known after
  * all beams have been added, so out-of-range nodes are reported by gebt_model_finalize().
  *
+ * The descriptor header is validated: h.struct_size = sizeof(gebt_constraint) and
+ * h.abi_version = GEBT_ABI_VERSION are required.
+ *
  * @param id receives the model-level constraint index (0-based, in add order); this is the id
  *           accepted by gebt_system_set_prescribed().
- * @return GEBT_OK, GEBT_INVALID_ARGUMENT (unknown kind), GEBT_MODEL_FROZEN.
+ * @return GEBT_OK, GEBT_INVALID_ARGUMENT (malformed descriptor: bad header or unknown kind),
+ *         GEBT_MODEL_FROZEN.
  */
 gebt_status gebt_model_add_constraint(gebt_model* model, const gebt_constraint* constraint,
-                                      uint64_t* id);
+                                      size_t* id);
 
 /**
  * Freezes the model: builds the whole discrete model once (reference-line fit, sections,
@@ -476,10 +500,10 @@ gebt_status gebt_system_step(gebt_system* system, gebt_step_result* result);
  * Assigns (replaces) the external load of one node. `loads` is global [Fx, Fy, Fz, Mx, My, Mz].
  * @return GEBT_OUT_OF_RANGE if node is not a node of this system.
  */
-gebt_status gebt_system_set_node_load(gebt_system* system, uint64_t node, const double loads[6]);
+gebt_status gebt_system_set_node_load(gebt_system* system, size_t node, const double loads[6]);
 
 /** Adds to (accumulates) the external load of one node. Same conventions as set_node_load. */
-gebt_status gebt_system_add_node_load(gebt_system* system, uint64_t node, const double loads[6]);
+gebt_status gebt_system_add_node_load(gebt_system* system, size_t node, const double loads[6]);
 
 /**
  * Bulk ASSIGNMENT of node loads.
@@ -521,7 +545,7 @@ gebt_status gebt_system_get_node_states(const gebt_system* system, gebt_node_dat
  * @param u          [dx, dy, dz, qw, qx, qy, qz] relative to the reference configuration.
  * @return GEBT_OK, GEBT_OUT_OF_RANGE (no such constraint, or it is not Prescribed).
  */
-gebt_status gebt_system_set_prescribed(gebt_system* system, uint64_t constraint,
+gebt_status gebt_system_set_prescribed(gebt_system* system, size_t constraint,
                                        const gebt_pose* u);
 
 /**
@@ -556,7 +580,7 @@ size_t gebt_system_num_constraint_rows(const gebt_system* system);
 double gebt_system_time(const gebt_system* system);
 
 /** Number of steps taken so far. */
-uint64_t gebt_system_time_step_index(const gebt_system* system);
+size_t gebt_system_time_step_index(const gebt_system* system);
 
 /** Copies this system's last error message. Same contract as gebt_model_last_error(). */
 gebt_status gebt_system_last_error(const gebt_system* system, char* buf, size_t cap, size_t* len);
@@ -568,9 +592,15 @@ gebt_status gebt_system_last_error(const gebt_system* system, char* buf, size_t 
 /* =============================================================================================
  * Layout freeze checks. `_Static_assert` is C11; C++ users (and the library itself) assert the
  * same numbers in src/api/c_api.cpp.
+ *
+ * Every integer field is `size_t`, so the sizes below are the frozen ABI v1 layout on the only
+ * platform v1 supports: 64-bit (sizeof(size_t) == 8). The first assertion states that
+ * requirement; on any other platform this header does not compile, on purpose.
  * ============================================================================================= */
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
-_Static_assert(sizeof(gebt_header) == 8, "gebt_header must be 8 bytes");
+_Static_assert(sizeof(size_t) == 8, "libgebt C ABI v1 requires a 64-bit platform (sizeof(size_t) == 8)");
+
+_Static_assert(sizeof(gebt_header) == 16, "gebt_header must be 16 bytes");
 _Static_assert(sizeof(gebt_vec3) == 24, "gebt_vec3 must be 24 bytes");
 _Static_assert(sizeof(gebt_vec6) == 48, "gebt_vec6 must be 48 bytes");
 _Static_assert(sizeof(gebt_pose) == 56, "gebt_pose must be 56 bytes");
@@ -578,40 +608,76 @@ _Static_assert(sizeof(gebt_matrix6) == 288, "gebt_matrix6 must be 288 bytes");
 _Static_assert(sizeof(gebt_node_input) == 216, "gebt_node_input must be 216 bytes");
 _Static_assert(sizeof(gebt_node_data) == 264, "gebt_node_data must be 264 bytes");
 _Static_assert(sizeof(gebt_node_loads) == 48, "gebt_node_loads must be 48 bytes");
-_Static_assert(sizeof(gebt_section_desc) == 592, "gebt_section_desc must be 592 bytes");
-_Static_assert(sizeof(gebt_constraint) == 128, "gebt_constraint must be 128 bytes");
-_Static_assert(sizeof(gebt_params) == 88, "gebt_params must be 88 bytes");
-_Static_assert(_Alignof(gebt_header) == 4, "gebt_header alignment");
+_Static_assert(sizeof(gebt_section) == 600, "gebt_section must be 600 bytes");
+_Static_assert(sizeof(gebt_constraint) == 152, "gebt_constraint must be 152 bytes");
+_Static_assert(sizeof(gebt_params) == 96, "gebt_params must be 96 bytes");
+_Static_assert(sizeof(gebt_beam_input) == 352, "gebt_beam_input must be 352 bytes");
+_Static_assert(sizeof(gebt_step_result) == 80, "gebt_step_result must be 80 bytes");
+
+_Static_assert(_Alignof(gebt_header) == 8, "gebt_header alignment");
 _Static_assert(_Alignof(gebt_vec3) == 8, "gebt_vec3 alignment");
 _Static_assert(_Alignof(gebt_node_data) == 8, "gebt_node_data alignment");
 _Static_assert(_Alignof(gebt_constraint) == 8, "gebt_constraint alignment");
+
+_Static_assert(offsetof(gebt_header, abi_version) == 8, "gebt_header.abi_version offset");
+_Static_assert(offsetof(gebt_node_input, x0) == 0, "gebt_node_input.x0 offset");
 _Static_assert(offsetof(gebt_node_input, u0) == 56, "gebt_node_input.u0 offset");
 _Static_assert(offsetof(gebt_node_input, v0) == 112, "gebt_node_input.v0 offset");
 _Static_assert(offsetof(gebt_node_input, vd0) == 160, "gebt_node_input.vd0 offset");
 _Static_assert(offsetof(gebt_node_input, s) == 208, "gebt_node_input.s offset");
+_Static_assert(offsetof(gebt_node_data, id) == 0, "gebt_node_data.id offset");
 _Static_assert(offsetof(gebt_node_data, position) == 8, "gebt_node_data.position offset");
 _Static_assert(offsetof(gebt_node_data, displacement) == 64, "gebt_node_data.displacement offset");
 _Static_assert(offsetof(gebt_node_data, velocity) == 120, "gebt_node_data.velocity offset");
 _Static_assert(offsetof(gebt_node_data, acceleration) == 168, "gebt_node_data.acceleration offset");
 _Static_assert(offsetof(gebt_node_data, loads) == 216, "gebt_node_data.loads offset");
-_Static_assert(offsetof(gebt_section_desc, mass) == 16, "gebt_section_desc.mass offset");
-_Static_assert(offsetof(gebt_section_desc, stiffness) == 304, "gebt_section_desc.stiffness offset");
-_Static_assert(offsetof(gebt_constraint, node_a) == 8, "gebt_constraint.node_a offset");
-_Static_assert(offsetof(gebt_constraint, node_b) == 16, "gebt_constraint.node_b offset");
-_Static_assert(offsetof(gebt_constraint, offset) == 24, "gebt_constraint.offset offset");
-_Static_assert(offsetof(gebt_constraint, axis) == 48, "gebt_constraint.axis offset");
-_Static_assert(offsetof(gebt_constraint, prescribed_u) == 72, "gebt_constraint.prescribed_u offset");
-_Static_assert(offsetof(gebt_constraint, prescribed_q) == 96, "gebt_constraint.prescribed_q offset");
-#if defined(UINTPTR_MAX) && (UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu)
-/* Pointer-bearing descriptors: sizes below are the frozen ABI v1 (64-bit) layout. */
-_Static_assert(sizeof(gebt_beam_desc) == 336, "gebt_beam_desc must be 336 bytes (64-bit)");
-_Static_assert(sizeof(gebt_step_result) == 64, "gebt_step_result must be 64 bytes (64-bit)");
-_Static_assert(offsetof(gebt_beam_desc, root_u) == 88, "gebt_beam_desc.root_u offset");
-_Static_assert(offsetof(gebt_beam_desc, ref_s) == 296, "gebt_beam_desc.ref_s offset");
-_Static_assert(offsetof(gebt_beam_desc, sections) == 320, "gebt_beam_desc.sections offset");
-_Static_assert(offsetof(gebt_step_result, err_buf) == 40, "gebt_step_result.err_buf offset");
-_Static_assert(offsetof(gebt_step_result, err_len) == 56, "gebt_step_result.err_len offset");
-#endif
+
+_Static_assert(offsetof(gebt_section, s) == 16, "gebt_section.s offset");
+_Static_assert(offsetof(gebt_section, mass) == 24, "gebt_section.mass offset");
+_Static_assert(offsetof(gebt_section, stiffness) == 312, "gebt_section.stiffness offset");
+
+_Static_assert(offsetof(gebt_beam_input, element_order) == 16, "gebt_beam_input.element_order offset");
+_Static_assert(offsetof(gebt_beam_input, quadrature_rule) == 24, "gebt_beam_input.quadrature_rule offset");
+_Static_assert(offsetof(gebt_beam_input, quadrature_style) == 32, "gebt_beam_input.quadrature_style offset");
+_Static_assert(offsetof(gebt_beam_input, section_refinement) == 40, "gebt_beam_input.section_refinement offset");
+_Static_assert(offsetof(gebt_beam_input, mu) == 48, "gebt_beam_input.mu offset");
+_Static_assert(offsetof(gebt_beam_input, root_kind) == 96, "gebt_beam_input.root_kind offset");
+_Static_assert(offsetof(gebt_beam_input, root_u) == 104, "gebt_beam_input.root_u offset");
+_Static_assert(offsetof(gebt_beam_input, root_position) == 160, "gebt_beam_input.root_position offset");
+_Static_assert(offsetof(gebt_beam_input, root_velocity) == 216, "gebt_beam_input.root_velocity offset");
+_Static_assert(offsetof(gebt_beam_input, root_acceleration) == 264, "gebt_beam_input.root_acceleration offset");
+_Static_assert(offsetof(gebt_beam_input, ref_s) == 312, "gebt_beam_input.ref_s offset");
+_Static_assert(offsetof(gebt_beam_input, ref_pts) == 320, "gebt_beam_input.ref_pts offset");
+_Static_assert(offsetof(gebt_beam_input, n_ref) == 328, "gebt_beam_input.n_ref offset");
+_Static_assert(offsetof(gebt_beam_input, sections) == 336, "gebt_beam_input.sections offset");
+_Static_assert(offsetof(gebt_beam_input, n_sections) == 344, "gebt_beam_input.n_sections offset");
+
+_Static_assert(offsetof(gebt_params, dynamic) == 16, "gebt_params.dynamic offset");
+_Static_assert(offsetof(gebt_params, dt) == 24, "gebt_params.dt offset");
+_Static_assert(offsetof(gebt_params, rho_inf) == 32, "gebt_params.rho_inf offset");
+_Static_assert(offsetof(gebt_params, atol) == 40, "gebt_params.atol offset");
+_Static_assert(offsetof(gebt_params, rtol) == 48, "gebt_params.rtol offset");
+_Static_assert(offsetof(gebt_params, max_iter) == 56, "gebt_params.max_iter offset");
+_Static_assert(offsetof(gebt_params, static_load_retries) == 64, "gebt_params.static_load_retries offset");
+_Static_assert(offsetof(gebt_params, gravity) == 72, "gebt_params.gravity offset");
+
+_Static_assert(offsetof(gebt_step_result, converged) == 16, "gebt_step_result.converged offset");
+_Static_assert(offsetof(gebt_step_result, linear_solve_failed) == 24, "gebt_step_result.linear_solve_failed offset");
+_Static_assert(offsetof(gebt_step_result, iterations) == 32, "gebt_step_result.iterations offset");
+_Static_assert(offsetof(gebt_step_result, solve_attempts) == 40, "gebt_step_result.solve_attempts offset");
+_Static_assert(offsetof(gebt_step_result, load_factor) == 48, "gebt_step_result.load_factor offset");
+_Static_assert(offsetof(gebt_step_result, err_buf) == 56, "gebt_step_result.err_buf offset");
+_Static_assert(offsetof(gebt_step_result, err_cap) == 64, "gebt_step_result.err_cap offset");
+_Static_assert(offsetof(gebt_step_result, err_len) == 72, "gebt_step_result.err_len offset");
+
+_Static_assert(offsetof(gebt_constraint, kind) == 16, "gebt_constraint.kind offset");
+_Static_assert(offsetof(gebt_constraint, derive_offset) == 24, "gebt_constraint.derive_offset offset");
+_Static_assert(offsetof(gebt_constraint, node_a) == 32, "gebt_constraint.node_a offset");
+_Static_assert(offsetof(gebt_constraint, node_b) == 40, "gebt_constraint.node_b offset");
+_Static_assert(offsetof(gebt_constraint, offset) == 48, "gebt_constraint.offset offset");
+_Static_assert(offsetof(gebt_constraint, axis) == 72, "gebt_constraint.axis offset");
+_Static_assert(offsetof(gebt_constraint, prescribed_u) == 96, "gebt_constraint.prescribed_u offset");
+_Static_assert(offsetof(gebt_constraint, prescribed_q) == 120, "gebt_constraint.prescribed_q offset");
 #endif /* C11 */
 
 #endif /* GEBT_GEBT_C_H */

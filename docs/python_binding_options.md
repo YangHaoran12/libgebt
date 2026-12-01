@@ -77,7 +77,7 @@ with gebt.Simulation(spec) as sim:           # __init__ == C++ Build()；显式�
 ## ctypes 实现细节（错误/内存/生命周期）
 
 - **argtypes/restype 在模块 import 时一次性声明**，不在调用点现场建列表；热路径用 `c_void_p` + `arr.ctypes.data`（实测 ~0.23 µs），**不用 `ndpointer`**（每次 +1.3 µs）；只在构建期（冷路径）用 `ndpointer` 做 dtype/contiguity 校验。
-- **错误**：`int32_t` 状态码（0=OK, 1=INVALID_ARG, 2=OUT_OF_RANGE, 3=STATE, 4=OOM, 5=INTERNAL）；`gebt_last_error()` 返回线程局部字符串指针，下次同线程调用即失效 → Python 立即 `decode()`。每个 C 入口 `try/catch(...)`，任何 C++ 异常不得跨 ABI（`gebt::api` 本身是抛异常的，见 `types.hpp:91-115`）。
+- **错误**：`int` 状态码（`gebt_status`；0=OK、负数=错误、正数=非错误状态）；`gebt_last_error()` 返回线程局部字符串指针，下次同线程调用即失效 → Python 立即 `decode()`。每个 C 入口 `try/catch(...)`，任何 C++ 异常不得跨 ABI（`gebt::api` 本身是抛异常的，见 `types.hpp:91-115`）。
 - **异常类**：`GebtError(RuntimeError)` → `StatusError(GebtError)`；按状态再派生 `InvalidArgumentError(StatusError, ValueError)`、`OutOfRangeError(StatusError, IndexError)`、`StateError(StatusError, RuntimeError)`，这样 `except ValueError` 等 Python 惯用法仍成立。`NotConvergedError(GebtError)` 只由 `sim.step(strict=True)` 抛，理由：不收敛时状态已回滚到最近一次收敛构型，属正常控制流（静态加载爬升必然经历），默认抛会把循环写成 try/except 且丢掉 `load_factor` 诊断。
 - **内存**：所有输入/输出数组由 **Python 分配并持有**，C 只借指针、不保存、不释放；`read_nodes(out=...)` 返回 `out` 本身（同一块内存），不返回 `np.ctypeslib.as_array` 的 C 内存视图——否则 `Simulation` 释放后视图悬垂，且 `frombuffer`/`as_array` 的可写标志与 stride 语义要额外维护。确实需要零拷贝视图时，提供 `owner` 包装类（数组 + 强引用 sim + `writeable=False`），不进 v1。
 - **生命周期**：`close()` 幂等——`h = self._h; self._h = None; self._free(h)`（先摘句柄再 free，防重入/双 free）；所有方法先 `_live()` 检查，已关闭抛 `RuntimeError`。`__del__` 只做 `try: self.close() except Exception: pass`，并**把 free 函数预先绑到实例属性**（解释器关闭时模块全局可能已为 None）。把 `with` 写成文档推荐用法，`__del__` 只作兜底。
@@ -86,10 +86,10 @@ with gebt.Simulation(spec) as sim:           # __init__ == C++ Build()；显式�
 ## 打包与 CI
 
 - **CMake**：`project(libgebt VERSION 0.1.0)`；`GNUInstallDirs`；`set_target_properties(gebt PROPERTIES VERSION 0.1.0 SOVERSION 0)`（当前 SONAME 无版本，升级会静默换 ABI）；`install(TARGETS gebt EXPORT gebtTargets ...)` + `install(DIRECTORY include/gebt ...)` + `gebtConfig.cmake`（C++/Julia 使用者需要）；`-fvisibility=hidden` + `GEBT_API` 导出宏（现状 81 个 `gebt::` 符号外泄；验收时 `nm -D --defined-only | grep -v ' gebt_'` 应只剩标准库/弱符号）。
-- **C 头**：`include/gebt/gebt_c.h` 纯 C99，只含 `stdint.h`/`stddef.h`，只用 `double`/`uint64_t`/不透明指针，不出现 `bool`/`size_t`/STL/异常；结构体要么不透明，要么带 `size` 字段。ctypes 运行时**不需要**这个头，但 install 与 C/Julia 编译期需要；不放进 wheel。
+- **C 头**：`include/gebt/gebt_c.h` 只含 `<stddef.h>`；整型字段与整型参数一律 `size_t`（唯一例外是状态返回 `int`），另只用 `double`/不透明指针，不出现 `bool`/STL/异常；v1 只承诺 64 位平台（`sizeof(size_t)==8`）。C99 也能编译（`_Static_assert` 块按 C11 保护），C11 下由 `_Static_assert` 钉死布局。ctypes 运行时**不需要**这个头，但 install 与 C/Julia 编译期需要；不放进 wheel。
 - **wheel**：`pyproject.toml` + scikit-build-core（CMake 已是构建系统，手工 `bdist_wheel` 要复刻 install 逻辑）；`wheel.py-api = "py3"` + `wheel.platlib = true` 得到 `py3-none-linux_x86_64`（纯 Python 代码 + 随包 `.so`，绝不能落到 `none-any`），manylinux 标签由 manylinux 容器内构建 + `auditwheel repair` 得到（本库只依赖 libstdc++/libm/libgcc，repair 只重打标签）；包布局 `gebt/__init__.py`（内含 ctypes 层）+ `gebt/_libs/libgebt.so.0`；默认 wheel = Release + `BUILD_SHARED_LIBS=ON` + 纯 Eigen（Kokkos 关闭），GPU/Kokkos 变体单独 tag。
-- **查找顺序**：`GEBT_LIB` → 包内 `_libs/`（相对 `__file__`）→ `<repo>/build/libgebt.so`（开发树）→ `find_library("gebt")` → `OSError` 并打印构建命令；加载后立刻校验 `gebt_abi_version()` 的 major 与 Python 侧期望一致（开发树里的旧 `.so` 是最常见的误加载源）。
-- **CI**：Linux GitHub Actions：Release shared 构建 + `ctest`（现有 14 xval 是正确性 gate）→ `cmake --install /tmp/gebt` → **从 install 前缀（而非 build 树）**跑 `pytest` → `pip wheel` 后在干净 venv 安装再跑一遍；macOS arm64 一条；Windows MSVC 可选（C ABI 用 `stdint`/显式 cdecl 即可支持）；导出符号检查；可选 Julia job 用 `ccall((:gebt_abi_version, lib), Cint, ())` 证明 ABI 可移植。
+- **查找顺序**：`GEBT_LIB` → 包内 `_libs/`（相对 `__file__`）→ `<repo>/build/libgebt.so`（开发树）→ `find_library("gebt")` → `OSError` 并打印构建命令；加载后立刻校验 `gebt_abi_version()`（`restype = ctypes.c_size_t`）的 major 与 Python 侧期望一致（开发树里的旧 `.so` 是最常见的误加载源）。
+- **CI**：Linux GitHub Actions：Release shared 构建 + `ctest`（现有 14 xval 是正确性 gate）→ `cmake --install /tmp/gebt` → **从 install 前缀（而非 build 树）**跑 `pytest` → `pip wheel` 后在干净 venv 安装再跑一遍；macOS arm64 一条；Windows MSVC 可选（C ABI 只用 `stddef.h`/显式 cdecl 即可支持，需 64 位工具链）；导出符号检查；可选 Julia job 用 `ccall((:gebt_abi_version, lib), Csize_t, ())` 证明 ABI 可移植。
 - **pytest 三层**：①契约层（loader 查找顺序、ABI 版本拒绝、状态码→异常类、closed/double-close、`with`）；②数值层（Python 驱动 case，与 `xval/golden/*.tsv` 比对，解析规则同 `xval/golden.hpp`：`#` 元数据顺序无关、`# tol`/`# columns`/`# step_gap`/`# vector`，行数/列数严格对齐且步号按 `step_gap` 递增，四元数按 `q ~ -q` 归一，判据 `|Δ| ≤ atol + rtol|g|`）；③生命周期/性能层（1e4 步 RSS 不增、单次调用 <5 µs、总开销占墙钟 <5%）。
 - **防漂移**：不为 14 个 case 各写第三份工况定义（现状已是 kynema 生成器与 `tests/xval_*.cpp` 各一份，见 `xval/README.md`）。Python 先只覆盖几何已数据化的 `iea15mw`+2 个解析用例，其余继续由 ctest 门禁；中期把工况参数抽到 `xval/cases/*.tsv` 由 C++/Python 共读，才扩到全 14 例。
 
@@ -104,7 +104,7 @@ with gebt.Simulation(spec) as sim:           # __init__ == C++ Build()；显式�
 ## 验收清单
 
 1. `gebt_c.h` 以 `gcc -std=c99 -fsyntax-only` 通过，无 C++/Eigen/异常类型；所有入口 `extern "C"` + `GEBT_API` + 内部 `catch(...)`。
-2. `gebt_abi_version()` 返回 1；加载器拒绝 major 不匹配的 `.so`；`GEBT_LIB` 指向不存在路径时报错含构建命令。
+2. `gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（0x00010000，`size_t`）；加载器拒绝 major 不匹配的 `.so`；`GEBT_LIB` 指向不存在路径时报错含构建命令。
 3. `nm -D --defined-only libgebt.so` 只多出 `gebt_*` 导出，无新增 `gebt::` C++ 符号。
 4. `cmake --install build --prefix /tmp/gebt` 产出 `lib/libgebt.so.0.1.0`+`.so.0`+`.so`、`include/gebt/gebt_c.h`、`lib/cmake/gebt/*.cmake`；从该前缀（非 build 树）`import gebt` 成功。
 5. `pip wheel .` 得到 `py3-none-linux_x86_64`（`auditwheel repair` 后为 `py3-none-manylinux_2_28_x86_64`），内含 `gebt/_libs/libgebt.so.0`，不是 `none-any`；干净 venv 安装后 `pytest` 全绿。

@@ -85,7 +85,7 @@ enum {
 
 ## last_error 语义
 
-- 归属与存储：句柄内固定 `char msg[GEBT_ERROR_MESSAGE_MAX]`（建议 1024）+ `size_t len`；错误路径只做 `memcpy`，不分配。句柄为不透明类型 `typedef struct gebt_handle gebt_handle;`，首字段 `uint64_t magic`。
+- 归属与存储：句柄内固定 `char msg[GEBT_ERROR_MESSAGE_MAX]`（建议 1024）+ `size_t len`；错误路径只做 `memcpy`，不分配。句柄为不透明类型 `typedef struct gebt_handle gebt_handle;`，首字段 `size_t magic`（实现内部字段，不属于 ABI 布局；整型统一 `size_t`）。
 - 写入时机：仅 `rc < 0` 的调用写入；成功调用不清空（读的人必须在判错分支里读）。首次失败前为空串。
 - 两段式 API：`size_t gebt_last_error_size(const gebt_handle* h)` 返回所需字节数（含 NUL；0 = 无消息）；`gebt_status gebt_last_error(const gebt_handle* h, char* buf, size_t cap, size_t* out_len)` 复制消息。
 - 截断语义：最多写 `cap-1` 字节且**总是** NUL 结尾；`*out_len` 返回完整长度（不含 NUL）；`cap == 0` 且 `buf == NULL` 时只查询；截断返回 `GEBT_SIZE_MISMATCH`（缓冲仍可安全打印），完整复制返回 `OK`。库端自身把超长消息截到 `GEBT_ERROR_MESSAGE_MAX`，故 `last_error_size` 是准确值。

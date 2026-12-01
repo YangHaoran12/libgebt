@@ -35,7 +35,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -52,7 +51,8 @@
 // ---------------------------------------------------------------------------------------------
 // Freeze checks for the C++ side (the header pins the same numbers with _Static_assert for C11).
 // ---------------------------------------------------------------------------------------------
-static_assert(sizeof(gebt_header) == 8, "gebt_header layout");
+static_assert(sizeof(size_t) == 8, "C ABI v1 requires a 64-bit platform (sizeof(size_t) == 8)");
+static_assert(sizeof(gebt_header) == 16, "gebt_header layout");
 static_assert(sizeof(gebt_vec3) == 24, "gebt_vec3 layout");
 static_assert(sizeof(gebt_vec6) == 48, "gebt_vec6 layout");
 static_assert(sizeof(gebt_pose) == 56, "gebt_pose layout");
@@ -60,14 +60,16 @@ static_assert(sizeof(gebt_matrix6) == 288, "gebt_matrix6 layout");
 static_assert(sizeof(gebt_node_input) == 216, "gebt_node_input layout");
 static_assert(sizeof(gebt_node_data) == 264, "gebt_node_data layout");
 static_assert(sizeof(gebt_node_loads) == 48, "gebt_node_loads layout");
-static_assert(sizeof(gebt_section_desc) == 592, "gebt_section_desc layout");
-static_assert(sizeof(gebt_constraint) == 128, "gebt_constraint layout");
-static_assert(sizeof(gebt_params) == 88, "gebt_params layout");
-static_assert(sizeof(gebt_beam_desc) == 336, "gebt_beam_desc layout (64-bit)");
-static_assert(sizeof(gebt_step_result) == 64, "gebt_step_result layout (64-bit)");
+static_assert(sizeof(gebt_section) == 600, "gebt_section layout");
+static_assert(sizeof(gebt_constraint) == 152, "gebt_constraint layout");
+static_assert(sizeof(gebt_params) == 96, "gebt_params layout");
+static_assert(sizeof(gebt_beam_input) == 352, "gebt_beam_input layout");
+static_assert(sizeof(gebt_step_result) == 80, "gebt_step_result layout");
+static_assert(alignof(gebt_header) == 8, "gebt_header alignment");
 static_assert(alignof(gebt_vec3) == 8, "gebt_vec3 alignment");
 static_assert(alignof(gebt_node_data) == 8, "gebt_node_data alignment");
 static_assert(alignof(gebt_constraint) == 8, "gebt_constraint alignment");
+static_assert(offsetof(gebt_header, abi_version) == 8, "gebt_header.abi_version offset");
 static_assert(offsetof(gebt_node_input, u0) == 56, "gebt_node_input.u0 offset");
 static_assert(offsetof(gebt_node_input, v0) == 112, "gebt_node_input.v0 offset");
 static_assert(offsetof(gebt_node_input, vd0) == 160, "gebt_node_input.vd0 offset");
@@ -77,20 +79,32 @@ static_assert(offsetof(gebt_node_data, displacement) == 64, "gebt_node_data.disp
 static_assert(offsetof(gebt_node_data, velocity) == 120, "gebt_node_data.velocity offset");
 static_assert(offsetof(gebt_node_data, acceleration) == 168, "gebt_node_data.acceleration offset");
 static_assert(offsetof(gebt_node_data, loads) == 216, "gebt_node_data.loads offset");
-static_assert(offsetof(gebt_section_desc, mass) == 16, "gebt_section_desc.mass offset");
-static_assert(offsetof(gebt_section_desc, stiffness) == 304, "gebt_section_desc.stiffness offset");
-static_assert(offsetof(gebt_constraint, node_a) == 8, "gebt_constraint.node_a offset");
-static_assert(offsetof(gebt_constraint, node_b) == 16, "gebt_constraint.node_b offset");
-static_assert(offsetof(gebt_constraint, offset) == 24, "gebt_constraint.offset offset");
-static_assert(offsetof(gebt_constraint, prescribed_q) == 96, "gebt_constraint.prescribed_q offset");
-static_assert(offsetof(gebt_beam_desc, root_u) == 88, "gebt_beam_desc.root_u offset");
-static_assert(offsetof(gebt_beam_desc, ref_s) == 296, "gebt_beam_desc.ref_s offset");
-static_assert(offsetof(gebt_beam_desc, sections) == 320, "gebt_beam_desc.sections offset");
-static_assert(offsetof(gebt_step_result, err_buf) == 40, "gebt_step_result.err_buf offset");
-static_assert(offsetof(gebt_step_result, err_len) == 56, "gebt_step_result.err_len offset");
+static_assert(offsetof(gebt_section, mass) == 24, "gebt_section.mass offset");
+static_assert(offsetof(gebt_section, stiffness) == 312, "gebt_section.stiffness offset");
+static_assert(offsetof(gebt_beam_input, element_order) == 16, "gebt_beam_input.element_order offset");
+static_assert(offsetof(gebt_beam_input, mu) == 48, "gebt_beam_input.mu offset");
+static_assert(offsetof(gebt_beam_input, root_kind) == 96, "gebt_beam_input.root_kind offset");
+static_assert(offsetof(gebt_beam_input, root_u) == 104, "gebt_beam_input.root_u offset");
+static_assert(offsetof(gebt_beam_input, root_position) == 160, "gebt_beam_input.root_position offset");
+static_assert(offsetof(gebt_beam_input, ref_s) == 312, "gebt_beam_input.ref_s offset");
+static_assert(offsetof(gebt_beam_input, n_ref) == 328, "gebt_beam_input.n_ref offset");
+static_assert(offsetof(gebt_beam_input, sections) == 336, "gebt_beam_input.sections offset");
+static_assert(offsetof(gebt_beam_input, n_sections) == 344, "gebt_beam_input.n_sections offset");
+static_assert(offsetof(gebt_params, dynamic) == 16, "gebt_params.dynamic offset");
+static_assert(offsetof(gebt_params, max_iter) == 56, "gebt_params.max_iter offset");
+static_assert(offsetof(gebt_params, gravity) == 72, "gebt_params.gravity offset");
+static_assert(offsetof(gebt_step_result, converged) == 16, "gebt_step_result.converged offset");
+static_assert(offsetof(gebt_step_result, iterations) == 32, "gebt_step_result.iterations offset");
+static_assert(offsetof(gebt_step_result, err_buf) == 56, "gebt_step_result.err_buf offset");
+static_assert(offsetof(gebt_step_result, err_len) == 72, "gebt_step_result.err_len offset");
+static_assert(offsetof(gebt_constraint, kind) == 16, "gebt_constraint.kind offset");
+static_assert(offsetof(gebt_constraint, node_a) == 32, "gebt_constraint.node_a offset");
+static_assert(offsetof(gebt_constraint, offset) == 48, "gebt_constraint.offset offset");
+static_assert(offsetof(gebt_constraint, prescribed_q) == 120, "gebt_constraint.prescribed_q offset");
 static_assert(std::is_trivially_copyable_v<gebt_node_data>, "output node records are memcpy'd");
 static_assert(std::is_standard_layout_v<gebt_node_data>, "output node records are a C layout");
-static_assert(std::is_standard_layout_v<gebt_beam_desc>, "beam descriptors are a C layout");
+static_assert(std::is_standard_layout_v<gebt_beam_input>, "beam descriptors are a C layout");
+static_assert(std::is_standard_layout_v<gebt_constraint>, "constraint descriptors are a C layout");
 
 namespace {
 
@@ -104,8 +118,8 @@ using gebt::api::Vector6;
 // Magic cookies: cheap detection of "wrong handle type" and "use after destroy". They are not a
 // substitute for correct lifetime management (reading a freed handle is undefined either way), but
 // they turn the common model/system mix-up into GEBT_INVALID_STATE instead of a crash.
-constexpr std::uint64_t kModelMagic = 0x47454254'4D4F4445ull;   // "GEBTMODE"
-constexpr std::uint64_t kSystemMagic = 0x47454254'53595354ull;  // "GEBTSYST"
+constexpr std::size_t kModelMagic = 0x47454254'4D4F4445ull;   // "GEBTMODE"
+constexpr std::size_t kSystemMagic = 0x47454254'53595354ull;  // "GEBTSYST"
 
 // ---------------------------------------------------------------------------------------------
 // per-handle last_error
@@ -248,75 +262,75 @@ void ApplyParams(gebt::api::SolutionBuilder& solution, const gebt_params& params
     solution.SetDampingFactor(params.rho_inf);
     solution.SetAbsoluteErrorTolerance(params.atol);
     solution.SetRelativeErrorTolerance(params.rtol);
-    solution.SetMaximumNonlinearIterations(static_cast<std::size_t>(params.max_iter));
-    solution.SetStaticLoadRetries(static_cast<std::size_t>(params.static_load_retries));
+    solution.SetMaximumNonlinearIterations(params.max_iter);
+    solution.SetStaticLoadRetries(params.static_load_retries);
     solution.SetGravity(Vector3{params.gravity.v[0], params.gravity.v[1], params.gravity.v[2]});
 }
 
 // Validates the whole descriptor BEFORE touching the builder, then applies it. That keeps
 // gebt_model_add_beam atomic: a rejected descriptor never leaves a half-configured body behind.
-void ApplyBeamDesc(gebt::api::BeamBuilder& beam, const gebt_beam_desc& desc) {
-    if (desc.element_order < 1) {
-        throw std::invalid_argument("gebt_beam_desc: element_order must be >= 1");
+void ApplyBeamInput(gebt::api::BeamBuilder& beam, const gebt_beam_input& desc) {
+    if (desc.element_order == 0) {
+        throw std::invalid_argument("gebt_beam_input: element_order must be >= 1");
     }
     if (desc.quadrature_rule > 1u) {
         throw std::invalid_argument(
-            "gebt_beam_desc: quadrature_rule must be 0 (GaussLegendre) or 1 (GaussLobatto)");
+            "gebt_beam_input: quadrature_rule must be 0 (GaussLegendre) or 1 (GaussLobatto)");
     }
     if (desc.quadrature_style > 1u) {
         throw std::invalid_argument(
-            "gebt_beam_desc: quadrature_style must be 0 (Segmented) or 1 (WholeBeam)");
+            "gebt_beam_input: quadrature_style must be 0 (Segmented) or 1 (WholeBeam)");
     }
     if (desc.root_kind > 2u) {
         throw std::invalid_argument(
-            "gebt_beam_desc: root_kind must be 0 (Free), 1 (Fixed) or 2 (Prescribed)");
+            "gebt_beam_input: root_kind must be 0 (Free), 1 (Fixed) or 2 (Prescribed)");
     }
     if (desc.n_ref < 2) {
-        throw std::invalid_argument("gebt_beam_desc: at least two reference-axis points are required");
+        throw std::invalid_argument("gebt_beam_input: at least two reference-axis points are required");
     }
     if (desc.ref_s == nullptr) {
-        throw std::invalid_argument("gebt_beam_desc: ref_s is NULL");
+        throw std::invalid_argument("gebt_beam_input: ref_s is NULL");
     }
     if (desc.ref_pts == nullptr) {
-        throw std::invalid_argument("gebt_beam_desc: ref_pts is NULL");
+        throw std::invalid_argument("gebt_beam_input: ref_pts is NULL");
     }
-    if (desc.n_sections < 1) {
-        throw std::invalid_argument("gebt_beam_desc: at least one section is required");
+    if (desc.n_sections == 0) {
+        throw std::invalid_argument("gebt_beam_input: at least one section is required");
     }
     if (desc.sections == nullptr) {
-        throw std::invalid_argument("gebt_beam_desc: sections is NULL");
+        throw std::invalid_argument("gebt_beam_input: sections is NULL");
     }
     // Same rules the facade's ValidateBeamInput applies (src/api/internal.cpp:472-520), checked
     // here so a typo is reported by add_beam rather than at finalize.
-    const std::size_t n_ref = static_cast<std::size_t>(desc.n_ref);
+    const std::size_t n_ref = desc.n_ref;
     for (std::size_t i = 0; i < n_ref; ++i) {
         const double s = desc.ref_s[i];
         if (!(s >= 0. && s <= 1.)) {
-            throw std::invalid_argument("gebt_beam_desc: ref_s must lie in [0, 1]");
+            throw std::invalid_argument("gebt_beam_input: ref_s must lie in [0, 1]");
         }
         if (i > 0 && s < desc.ref_s[i - 1]) {
-            throw std::invalid_argument("gebt_beam_desc: ref_s must be non-decreasing");
+            throw std::invalid_argument("gebt_beam_input: ref_s must be non-decreasing");
         }
     }
     if (desc.ref_s[0] != 0. || desc.ref_s[n_ref - 1] != 1.) {
-        throw std::invalid_argument("gebt_beam_desc: ref_s must start at 0 and end at 1");
+        throw std::invalid_argument("gebt_beam_input: ref_s must start at 0 and end at 1");
     }
-    const std::size_t n_sections = static_cast<std::size_t>(desc.n_sections);
+    const std::size_t n_sections = desc.n_sections;
     for (std::size_t i = 0; i < n_sections; ++i) {
         const double s = desc.sections[i].s;
         if (!(s >= 0. && s <= 1.)) {
-            throw std::invalid_argument("gebt_beam_desc: section s must lie in [0, 1]");
+            throw std::invalid_argument("gebt_beam_input: section s must lie in [0, 1]");
         }
         if (i > 0 && !(s > desc.sections[i - 1].s)) {
-            throw std::invalid_argument("gebt_beam_desc: section s must be strictly ascending");
+            throw std::invalid_argument("gebt_beam_input: section s must be strictly ascending");
         }
     }
 
     // ---- from here on only setters that cannot throw are called ----
-    beam.SetElementOrder(static_cast<std::size_t>(desc.element_order));
+    beam.SetElementOrder(desc.element_order);
     beam.SetQuadratureRule(static_cast<gebt::api::QuadratureRule>(desc.quadrature_rule));
     beam.SetQuadratureStyle(static_cast<gebt::api::QuadratureStyle>(desc.quadrature_style));
-    beam.SetSectionRefinement(static_cast<std::size_t>(desc.section_refinement));
+    beam.SetSectionRefinement(desc.section_refinement);
     beam.SetDampingProperties(ToVector6(desc.mu));
 
     switch (desc.root_kind) {
@@ -340,7 +354,7 @@ void ApplyBeamDesc(gebt::api::BeamBuilder& beam, const gebt_beam_desc& desc) {
                                                     desc.ref_pts[3 * i + 2]});
     }
     for (std::size_t i = 0; i < n_sections; ++i) {
-        const gebt_section_desc& section = desc.sections[i];
+        const gebt_section& section = desc.sections[i];
         beam.AddSection(section.s, ToMatrix6(section.mass), ToMatrix6(section.stiffness));
     }
 }
@@ -353,8 +367,8 @@ ConstraintInput ToConstraintInput(const gebt_constraint& desc) {
     }
     ConstraintInput constraint;
     constraint.kind = static_cast<gebt::api::ConstraintKind>(desc.kind);
-    constraint.node_a = static_cast<std::size_t>(desc.node_a);
-    constraint.node_b = static_cast<std::size_t>(desc.node_b);
+    constraint.node_a = desc.node_a;
+    constraint.node_b = desc.node_b;
     constraint.derive_offset = desc.derive_offset != 0u;
     constraint.offset = ToVector3(desc.offset);
     constraint.axis = ToVector3(desc.axis);
@@ -380,7 +394,7 @@ std::size_t ResolveStride(std::size_t stride_bytes, std::size_t record_size) noe
 // Handle definitions (opaque in the public header)
 // ---------------------------------------------------------------------------------------------
 struct gebt_model {
-    std::uint64_t magic{kModelMagic};
+    std::size_t magic{kModelMagic};
     LastError err{};
     InterfaceBuilder builder{};
     std::vector<ConstraintInput> constraints{};
@@ -391,7 +405,7 @@ struct gebt_model {
 struct gebt_system {
     explicit gebt_system(gebt::api::BeamInterface&& built) : beam(std::move(built)) {}
 
-    std::uint64_t magic{kSystemMagic};
+    std::size_t magic{kSystemMagic};
     mutable LastError err{};  // writable even through the const query entries
     gebt::api::BeamInterface beam;
     // Model-level constraint index -> BeamInterface::AddConstraint id. They differ because the
@@ -423,7 +437,7 @@ LastError& Slot(const gebt_system& system) noexcept { return system.err; }
 // =============================================================================================
 // Version
 // =============================================================================================
-extern "C" uint32_t gebt_abi_version(void) { return GEBT_ABI_VERSION; }
+extern "C" size_t gebt_abi_version(void) { return GEBT_ABI_VERSION; }
 
 // =============================================================================================
 // model
@@ -499,8 +513,8 @@ extern "C" gebt_status gebt_model_set_gravity(gebt_model* model, const gebt_vec3
     return Guard(model->err, [&] { model->builder.Solution().SetGravity(ToVector3(*gravity)); });
 }
 
-extern "C" gebt_status gebt_model_add_beam(gebt_model* model, const gebt_beam_desc* desc,
-                                           uint32_t* body) {
+extern "C" gebt_status gebt_model_add_beam(gebt_model* model, const gebt_beam_input* desc,
+                                           size_t* body) {
     if (const auto status = CheckModel(model, "gebt_model_add_beam"); status != GEBT_OK) {
         return status;
     }
@@ -516,11 +530,11 @@ extern "C" gebt_status gebt_model_add_beam(gebt_model* model, const gebt_beam_de
         return StoreError(model->err, GEBT_INVALID_ARGUMENT, "gebt_model_add_beam: NULL desc");
     }
     return Guard(model->err, [&] {
-        RequireHeader(desc->h, sizeof(gebt_beam_desc), "gebt_beam_desc");
+        RequireHeader(desc->h, sizeof(gebt_beam_input), "gebt_beam_input");
         // Configure a local builder first: if anything throws, the model is untouched.
         gebt::api::BeamBuilder beam;
-        ApplyBeamDesc(beam, *desc);
-        const std::uint32_t index = static_cast<std::uint32_t>(model->builder.BeamCount());
+        ApplyBeamInput(beam, *desc);
+        const std::size_t index = model->builder.BeamCount();
         model->builder.Beam(index) = std::move(beam);  // append (body index == BeamCount())
         *body = index;
     });
@@ -528,7 +542,7 @@ extern "C" gebt_status gebt_model_add_beam(gebt_model* model, const gebt_beam_de
 
 extern "C" gebt_status gebt_model_add_constraint(gebt_model* model,
                                                  const gebt_constraint* constraint,
-                                                 uint64_t* id) {
+                                                 size_t* id) {
     if (const auto status = CheckModel(model, "gebt_model_add_constraint"); status != GEBT_OK) {
         return status;
     }
@@ -546,10 +560,11 @@ extern "C" gebt_status gebt_model_add_constraint(gebt_model* model,
                           "gebt_model_add_constraint: NULL constraint");
     }
     return Guard(model->err, [&] {
+        RequireHeader(constraint->h, sizeof(gebt_constraint), "gebt_constraint");
         // Validate the kind before the vector grows, so a rejected descriptor changes nothing.
         const ConstraintInput converted = ToConstraintInput(*constraint);
         model->constraints.push_back(converted);
-        *id = static_cast<std::uint64_t>(model->constraints.size() - 1);
+        *id = model->constraints.size() - 1;
     });
 }
 
@@ -643,18 +658,18 @@ extern "C" gebt_status gebt_system_step(gebt_system* system, gebt_step_result* r
         // The C++ facade does not surface the linear-solve status (see the file header comment);
         // do not invent one.
         result->linear_solve_failed = 0u;
-        result->iterations = static_cast<std::uint64_t>(diagnostics.iterations);
-        result->solve_attempts = static_cast<std::uint64_t>(diagnostics.solve_attempts);
+        result->iterations = diagnostics.iterations;
+        result->solve_attempts = diagnostics.solve_attempts;
         result->load_factor = diagnostics.load_factor;
 
         const std::vector<double>& history = diagnostics.convergence_err;
         const std::size_t count = history.size();
         if (result->err_len != nullptr) {
-            *result->err_len = static_cast<std::uint64_t>(count);
+            *result->err_len = count;
         }
         std::size_t copied = 0;
         if (result->err_buf != nullptr && result->err_cap > 0) {
-            copied = std::min(count, static_cast<std::size_t>(result->err_cap));
+            copied = std::min(count, result->err_cap);
             if (copied > 0) std::memcpy(result->err_buf, history.data(), copied * sizeof(double));
         }
         truncated = result->err_buf != nullptr && result->err_cap > 0 && copied < count;
@@ -668,7 +683,7 @@ extern "C" gebt_status gebt_system_step(gebt_system* system, gebt_step_result* r
     return GEBT_OK;
 }
 
-extern "C" gebt_status gebt_system_set_node_load(gebt_system* system, uint64_t node,
+extern "C" gebt_status gebt_system_set_node_load(gebt_system* system, size_t node,
                                                  const double loads[6]) {
     if (const auto status = CheckSystem(system, "gebt_system_set_node_load"); status != GEBT_OK) {
         return status;
@@ -678,11 +693,10 @@ extern "C" gebt_status gebt_system_set_node_load(gebt_system* system, uint64_t n
                           "gebt_system_set_node_load: NULL loads");
     }
     const Vector6 value = ToVector6(loads);
-    return Guard(system->err,
-                 [&] { system->beam.SetNodeLoad(static_cast<std::size_t>(node), value); });
+    return Guard(system->err, [&] { system->beam.SetNodeLoad(node, value); });
 }
 
-extern "C" gebt_status gebt_system_add_node_load(gebt_system* system, uint64_t node,
+extern "C" gebt_status gebt_system_add_node_load(gebt_system* system, size_t node,
                                                  const double loads[6]) {
     if (const auto status = CheckSystem(system, "gebt_system_add_node_load"); status != GEBT_OK) {
         return status;
@@ -692,8 +706,7 @@ extern "C" gebt_status gebt_system_add_node_load(gebt_system* system, uint64_t n
                           "gebt_system_add_node_load: NULL loads");
     }
     const Vector6 value = ToVector6(loads);
-    return Guard(system->err,
-                 [&] { system->beam.AddNodeLoad(static_cast<std::size_t>(node), value); });
+    return Guard(system->err, [&] { system->beam.AddNodeLoad(node, value); });
 }
 
 extern "C" gebt_status gebt_system_set_node_loads(gebt_system* system,
@@ -766,7 +779,7 @@ extern "C" gebt_status gebt_system_get_node_states(const gebt_system* system, ge
         for (std::size_t i = 0; i < count; ++i) {
             const gebt::api::NodeData data = system->beam.GetNode(first + i);
             gebt_node_data record{};
-            record.id = static_cast<std::uint64_t>(data.id);
+            record.id = data.id;
             for (std::size_t c = 0; c < 3; ++c) {
                 record.position.p[c] = data.position[c];
                 record.displacement.p[c] = data.displacement[c];
@@ -785,7 +798,7 @@ extern "C" gebt_status gebt_system_get_node_states(const gebt_system* system, ge
     });
 }
 
-extern "C" gebt_status gebt_system_set_prescribed(gebt_system* system, uint64_t constraint,
+extern "C" gebt_status gebt_system_set_prescribed(gebt_system* system, size_t constraint,
                                                   const gebt_pose* u) {
     if (const auto status = CheckSystem(system, "gebt_system_set_prescribed"); status != GEBT_OK) {
         return status;
@@ -862,9 +875,9 @@ extern "C" double gebt_system_time(const gebt_system* system) {
     return system->beam.Time();
 }
 
-extern "C" uint64_t gebt_system_time_step_index(const gebt_system* system) {
+extern "C" size_t gebt_system_time_step_index(const gebt_system* system) {
     if (system == nullptr || system->magic != kSystemMagic) return 0u;
-    return static_cast<std::uint64_t>(system->beam.TimeStepIndex());
+    return system->beam.TimeStepIndex();
 }
 
 extern "C" gebt_status gebt_system_last_error(const gebt_system* system, char* buf, size_t cap,
