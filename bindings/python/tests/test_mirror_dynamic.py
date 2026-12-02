@@ -6,11 +6,11 @@ below cites the file and line).  Numbers the C++ sources do not assert (they onl
 them) are marked as *measured from the C++ binary* and checked with the tolerance the printout
 allows, so a regression is still caught but nothing is invented.
 
-The two rotating-beam golden trajectories are a special case: their strict criterion is not
-reachable through ABI v1 (see ``mirror_dynamic.GOLDEN_SKIPS``), so those tests verify the case
-mechanics (convergence, prescribed pose tracked to machine precision, a documented bound on the
-trajectory difference) and then ``pytest.skip`` the strict comparison with the reason and the
-measured deviation.
+Every ``xval_*`` golden case is compared strictly, with the criterion recorded in the golden's
+own header (``# tol: rtol=... atol=...``); the cases that used to be skips now pass because ABI
+v1.1 added standalone nodes, mass/spring elements, ``RotationControl`` and the velocity-only root
+initial state (``add_beam(root_velocity_sets_acceleration=False)``).  Whatever remains impossible
+is listed in ``mirror_dynamic.SKIPPED`` with the missing capability.
 
 Run alone with::
 
@@ -31,19 +31,25 @@ from mirror_common import CaseRun
 from mirror_dynamic import (
     BEARING_EXPECTED,
     CASES,
-    GOLDEN_SKIPS,
     HUB_EXPECTED_TIP_UZ,
     SKIPPED,
+    SPRING_PERIOD,
+    TIME_STEP,
     TWO_BEAM_EXPECTED,
     bearing_chain_results,
     check_golden,
+    compound_rotation_trajectory,
     dynamic_composite_trajectory,
     hub_multi_blade_results,
     load_golden,
+    mass_force_trajectory,
     massless_trajectory,
-    measure_golden,
+    precession_trajectory,
     revolute_joint_results,
+    revolute_joint_trajectory,
     rotating_beam_trajectory,
+    rotation_control_trajectory,
+    spring_mass_trajectory,
     two_beam_joint_results,
 )
 
@@ -53,11 +59,17 @@ from mirror_dynamic import (
 EXPECTED_CASE_NODES = {
     "xval_dynamic_composite": 5,
     "xval_rotating_beam": 6,
-    "xval_massless": 7,      # six beam nodes, then the hub (golden column layout)
-    "two_beam_joint": 14,    # 7 + 7
-    "bearing_chain": 9,      # base, hinge, seven beam nodes
-    "hub_multi_blade": 29,   # hub, then four blades of seven nodes
-    "revolute_joint": 6,     # hub, then five beam nodes
+    "xval_massless": 7,          # six beam nodes, then the hub (golden column layout)
+    "xval_rotation_control": 7,  # six beam nodes, then the fixed hub (golden column layout)
+    "xval_compound_rotation": 7,  # six beam nodes, then the prescribed hub
+    "xval_mass_force": 1,        # one standalone point mass
+    "xval_precession": 1,        # one standalone rigid body
+    "xval_spring_mass": 2,       # fixed node, then the point mass
+    "xval_revolute_joint": 8,    # six beam nodes, hub, ground (golden column layout)
+    "two_beam_joint": 14,        # 7 + 7
+    "bearing_chain": 9,          # base, hinge, seven beam nodes
+    "hub_multi_blade": 29,       # hub, then four blades of seven nodes
+    "revolute_joint": 6,         # hub, then five beam nodes
 }
 
 
@@ -133,16 +145,27 @@ def test_xval_rotating_beam_converges_and_tracks_the_prescribed_root():
           np.array2string(states[-1][-1], precision=9))
 
 
-def test_xval_rotating_beam_strict_golden_comparison_is_a_documented_skip():
-    states, _ = rotating_beam_trajectory()
-    golden = load_golden("rotating_beam_step_convergence")
-    measurement = measure_golden([state.reshape(-1) for state in states], golden,
-                                 "xval_rotating_beam")
+def _golden_measurement(label: str, golden_name: str, rows) -> object:
+    """check_golden on one trajectory, printing the worst deviation (never loosens the criterion)."""
+    golden = load_golden(golden_name)
+    measurement = check_golden(
+        [np.asarray(row, dtype=np.float64).reshape(-1) for row in rows], golden, label
+    )
     print(f"\n{measurement}")
-    # Regression bound for the ABI-convention offset (measured 2.42e-7, see GOLDEN_SKIPS):
-    # four orders above the golden's atol=1e-12, but stable and far below any physical change.
-    assert measurement.worst_abs < 1e-6
-    pytest.skip(GOLDEN_SKIPS["xval_rotating_beam"] + f" Measured here: {measurement}.")
+    return measurement
+
+
+def test_xval_rotating_beam_matches_golden():
+    """Strict golden comparison: no skip since ABI v1.1 added the velocity-only initial state."""
+    states, run = rotating_beam_trajectory()
+    assert run.steps == len(states) == 10
+    measurement = _golden_measurement(
+        "xval_rotating_beam", "rotating_beam_step_convergence", states
+    )
+    # Measure of record: worst |d| = 2.60e-15 against the golden's atol = 1e-12 (the 1e-12 bound
+    # below is the golden's own floor, kept as a regression guard).
+    assert measurement.worst_abs <= 1e-12
+    assert measurement.worst_ratio < 1.0
 
 
 # ---------------------------------------------------------------------------------------------
@@ -172,13 +195,243 @@ def test_xval_massless_tracks_the_prescribed_hub():
           np.array2string(states[-1][5], precision=9))
 
 
-def test_xval_massless_strict_golden_comparison_is_a_documented_skip():
-    states, _ = massless_trajectory()
-    golden = load_golden("rotating_beam_massless")
-    measurement = measure_golden([state.reshape(-1) for state in states], golden, "xval_massless")
-    print(f"\n{measurement}")
-    assert measurement.worst_abs < 1e-6
-    pytest.skip(GOLDEN_SKIPS["xval_massless"] + f" Measured here: {measurement}.")
+def test_xval_massless_matches_golden():
+    """Strict golden comparison on the standalone hub model (golden atol = 1e-10)."""
+    states, run = massless_trajectory()
+    assert run.steps == len(states) == 10
+    measurement = _golden_measurement("xval_massless", "rotating_beam_massless", states)
+    # Measure of record: worst |d| = 1.49e-15 (golden atol = 1e-10; bound = the golden's floor).
+    assert measurement.worst_abs <= 1e-12
+    assert measurement.worst_ratio < 1.0
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_rotation_control -- tests/xval_rotation_control.cpp: fixed hub + RotationControl(pitch
+# about x), golden atol = 1e-10 / rtol = 1e-8.
+# ---------------------------------------------------------------------------------------------
+def _rotation_axis_angle(axis, angle):
+    axis = np.asarray(axis, dtype=np.float64)
+    axis = axis / np.linalg.norm(axis)
+    return np.concatenate(
+        [[np.cos(0.5 * angle)], np.sin(0.5 * angle) * axis]
+    )
+
+
+def test_xval_rotation_control_matches_golden():
+    states, run = rotation_control_trajectory()
+    assert run.steps == len(states) == 10
+    measurement = _golden_measurement(
+        "xval_rotation_control", "rotating_beam_rotation_control", states
+    )
+    # Measured worst |d| = 1.38e-12 (golden atol = 1e-10).
+    assert measurement.worst_abs <= 1e-10
+    assert measurement.worst_ratio < 1.0
+
+
+def test_xval_rotation_control_tracks_the_commanded_pitch():
+    """The RotationControl pins the beam root's relative rotation to rot_x(t*pi/2)."""
+    states, _ = rotation_control_trajectory()
+    worst = 0.0
+    for step_index, state in enumerate(states, start=1):
+        pitch = TIME_STEP * step_index * np.pi / 2.0
+        hub, root = state[6], state[0]
+        np.testing.assert_allclose(hub[0:3], np.zeros(3), atol=1e-12)  # hub is Fixed
+        expected = _rotation_axis_angle((1.0, 0.0, 0.0), pitch)
+        quaternion = root[3:7]
+        if float(np.dot(quaternion, expected)) < 0.0:
+            quaternion = -quaternion
+        worst = max(worst, float(np.max(np.abs(quaternion - expected))))
+    print(f"\nRotationControl: root rotation follows rot_x(pitch), worst |d| = {worst:.3e}")
+    assert worst <= 1e-9
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_compound_rotation -- tests/xval_compound_rotation.cpp: RotationControl(pitch about x)
+# composed with a Prescribed azimuth about z; golden atol = 1e-7 / rtol = 1e-5.
+# ---------------------------------------------------------------------------------------------
+def _quaternion_product(a, b):
+    w1, x1, y1, z1 = a
+    w2, x2, y2, z2 = b
+    return np.array(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ]
+    )
+
+
+def test_xval_compound_rotation_matches_golden():
+    states, run = compound_rotation_trajectory()
+    assert run.steps == len(states) == 100
+    measurement = _golden_measurement(
+        "xval_compound_rotation", "rotating_beam_compound_rotation", states
+    )
+    # Measured worst |d| = 6.54e-9 (golden atol = 1e-7): the two Newton paths stop at slightly
+    # different points, as recorded in xval/README.md.  Still a strict pass.
+    assert measurement.worst_abs <= 1e-7
+    assert measurement.worst_ratio < 1.0
+
+
+def test_xval_compound_rotation_composes_azimuth_and_pitch():
+    """The base rotation (azimuth about z) and the commanded pitch about x do not commute."""
+    states, _ = compound_rotation_trajectory()
+    worst_u = worst_q = 0.0
+    for step_index, state in enumerate(states, start=1):
+        pitch = TIME_STEP * step_index * np.pi / 2.0
+        azimuth = 0.5 * pitch
+        hub, root = state[6], state[0]
+        hub_expected = _rotation_axis_angle((0.0, 0.0, 1.0), azimuth)
+        hub_q = hub[3:7]
+        if float(np.dot(hub_q, hub_expected)) < 0.0:
+            hub_q = -hub_q
+        worst_q = max(worst_q, float(np.max(np.abs(hub_q - hub_expected))))
+        # The rigid joint takes the hub rotation to the beam root at offset (2, 0, 0), then the
+        # RotationControl adds the pitch about x: R_root = R_z(azimuth) * R_x(pitch).
+        expected = _quaternion_product(
+            _rotation_axis_angle((0.0, 0.0, 1.0), azimuth),
+            _rotation_axis_angle((1.0, 0.0, 0.0), pitch),
+        )
+        quaternion = root[3:7]
+        if float(np.dot(quaternion, expected)) < 0.0:
+            quaternion = -quaternion
+        worst_q = max(worst_q, float(np.max(np.abs(quaternion - expected))))
+        displacement = np.array(
+            [2.0 * np.cos(azimuth) - 2.0, 2.0 * np.sin(azimuth), 0.0]
+        )
+        worst_u = max(worst_u, float(np.max(np.abs(root[0:3] - displacement))))
+    print(f"\ncomposed rotation: root pose worst |d| = {worst_u:.3e} (u), {worst_q:.3e} (q)")
+    assert worst_u <= 1e-8
+    assert worst_q <= 1e-8
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_mass_force -- tests/xval_mass_force.cpp: one free point mass under fx = 5, wy = 3.
+# The golden records velocities (vx vy vz wx wy wz), golden atol = 1e-12 / rtol = 1e-9.
+# ---------------------------------------------------------------------------------------------
+def test_xval_mass_force_matches_golden():
+    rows, run = mass_force_trajectory()
+    assert run.steps == len(rows) == 1000
+    golden = load_golden("mass_external_force")
+    assert golden.columns == ["vx", "vy", "vz", "wx", "wy", "wz"]
+    measurement = _golden_measurement("xval_mass_force", "mass_external_force", rows)
+    # Measured worst |d| = 5.55e-17, i.e. bit-identical (golden atol = 1e-12).
+    assert measurement.worst_abs <= 1e-12
+    assert measurement.worst_ratio < 1.0
+    # The rigid-body answer: v = (F/m) t, w = (M/J) t, t = 1000 * 1e-3 = 1 s.  The integrator's
+    # algorithmic damping leaves 0.05 % on the magnitude, far inside the 0.1 % below.
+    final = np.asarray(rows[-1], dtype=np.float64)
+    np.testing.assert_allclose(final[0], 5.0, rtol=1e-3)
+    np.testing.assert_allclose(final[4], 3.0, rtol=1e-3)
+    np.testing.assert_allclose(final[1:4], np.zeros(3), atol=1e-12)
+    np.testing.assert_allclose(final[[2, 3, 5]], np.zeros(3), atol=1e-12)
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_precession -- tests/xval_precession.cpp: one free rigid body, J = diag(1, 1, 0.5),
+# initial w = (0.5, 0.5, 1.0), 500 steps of dt = 0.01 s; golden atol = 1e-12 / rtol = 1e-9.
+# ---------------------------------------------------------------------------------------------
+def test_xval_precession_matches_golden():
+    rows, run = precession_trajectory()
+    assert run.steps == len(rows) == 500
+    measurement = _golden_measurement("xval_precession", "precession", rows)
+    # Measured worst |d| = 1.11e-16 (golden atol = 1e-12).
+    assert measurement.worst_abs <= 1e-12
+    assert measurement.worst_ratio < 1.0
+
+
+def test_xval_precession_keeps_the_body_at_the_origin():
+    """No force, so the mass node's translation stays exactly zero and the rotation stays unit."""
+    rows, _ = precession_trajectory()
+    worst_u = max(float(np.max(np.abs(np.asarray(row)[0:3]))) for row in rows)
+    worst_norm = max(abs(float(np.linalg.norm(np.asarray(row)[3:7])) - 1.0) for row in rows)
+    print(f"\nprecession: |u| worst = {worst_u:.3e}, |q| - 1 worst = {worst_norm:.3e}")
+    assert worst_u <= 1e-12
+    assert worst_norm <= 1e-12
+    # It must actually rotate: the last quaternion is far from the identity.
+    assert float(np.linalg.norm(np.asarray(rows[-1])[3:7] - np.array([1.0, 0.0, 0.0, 0.0]))) > 0.5
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_spring_mass -- tests/xval_spring_mass.cpp: fixed node + point mass on a k = 10 spring,
+# one period in 1000 steps, sampled every 10; golden atol = 1e-12 / rtol = 1e-9.
+# ---------------------------------------------------------------------------------------------
+def test_xval_spring_mass_matches_golden():
+    rows, run = spring_mass_trajectory()
+    golden = load_golden("spring_mass")
+    assert run.steps == 1000
+    assert len(rows) == len(golden.steps) == 100
+    assert golden.steps == list(range(10, 1001, 10))
+    measurement = _golden_measurement("xval_spring_mass", "spring_mass", rows)
+    # Measured worst |d| = 1.89e-15 (golden atol = 1e-12).
+    assert measurement.worst_abs <= 1e-12
+    assert measurement.worst_ratio < 1.0
+
+
+def test_xval_spring_mass_oscillates_along_x_only():
+    """The spring acts on translation only, so only ux of the mass node moves."""
+    rows, run = spring_mass_trajectory()
+    assert run.steps == 1000
+    values = np.asarray(rows, dtype=np.float64)
+    fixed_part, mass_part = values[:, 0:7], values[:, 7:14]
+    # Fixed node: no motion at all.
+    np.testing.assert_allclose(fixed_part, np.tile(np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+                                                   (values.shape[0], 1)), atol=1e-12)
+    # Mass node: y/z translation and the whole rotation untouched, x oscillates.
+    np.testing.assert_allclose(mass_part[:, 1:3], np.zeros((values.shape[0], 2)), atol=1e-12)
+    np.testing.assert_allclose(
+        mass_part[:, 3:7],
+        np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (values.shape[0], 1)),
+        atol=1e-12,
+    )
+    amplitude = float(np.max(np.abs(mass_part[:, 0])))
+    print(f"\nspring_mass: |ux| max = {amplitude:.6e}, one period = {SPRING_PERIOD:.6e} s")
+    # The spring has zero undeformed length and the mass starts at x = 2, so ux spans
+    # [0, -4] (x = 2 cos(sqrt(k/m) t)); the rho_inf = 0 algorithmic damping trims it a hair.
+    assert 3.5 < amplitude < 4.0
+    # One full period back: the residual displacement is the algorithmic-damping leftover,
+    # ~8e-5 (see the golden's last row), not the initial -2 offset.
+    assert abs(float(mass_part[-1, 0])) < 1e-3
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_revolute_joint -- tests/xval_revolute_joint.cpp: ground fixed at (0, 0, -1), zero-axis
+# revolute joint to the hub, hub rigidly jointed to the rotating beam; 5 steps, dt = 0.01 s.
+# Golden atol = 1e-12 / rtol = 1e-9, 8 node blocks (6 beam nodes, hub, ground).
+# ---------------------------------------------------------------------------------------------
+def test_xval_revolute_joint_matches_golden():
+    states, run = revolute_joint_trajectory()
+    assert run.steps == len(states) == 5
+    measurement = _golden_measurement(
+        "xval_revolute_joint", "rotating_beam_revolute_joint", states
+    )
+    # Measured worst |d| = 6.21e-16 (golden atol = 1e-12).
+    assert measurement.worst_abs <= 1e-12
+    assert measurement.worst_ratio < 1.0
+
+
+def test_xval_revolute_joint_zero_axis_falls_back_to_the_offset():
+    """The zero axis normalises the initial offset to +z, so the hub spins about z at 0.1 rad/s."""
+    states, _ = revolute_joint_trajectory()
+    worst_hub = worst_ground = 0.0
+    for step_index, state in enumerate(states, start=1):
+        angle = TIME_STEP * step_index * 0.1
+        hub, ground = state[6], state[7]
+        expected = _rotation_axis_angle((0.0, 0.0, 1.0), angle)
+        quaternion = hub[3:7]
+        if float(np.dot(quaternion, expected)) < 0.0:
+            quaternion = -quaternion
+        worst_hub = max(worst_hub, float(np.max(np.abs(quaternion - expected))))
+        np.testing.assert_allclose(hub[0:3], np.zeros(3), atol=1e-12)
+        worst_ground = max(
+            worst_ground,
+            float(np.max(np.abs(ground - np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])))),
+        )
+    print(f"\nrevolute(zero axis): hub spin worst |d| = {worst_hub:.3e}, "
+          f"ground fixed worst |d| = {worst_ground:.3e}")
+    assert worst_hub <= 1e-8
+    assert worst_ground <= 1e-12
 
 
 # ---------------------------------------------------------------------------------------------
@@ -216,9 +469,10 @@ def test_two_beam_joint_matches_the_cpp_assertions():
 # ---------------------------------------------------------------------------------------------
 # bearing_chain -- tests/bearing_chain.cpp: fixed base -> revolute -> hinge -> rigid -> beam.
 # The C++ source asserts convergence in both ABI-expressible modes (:87) and the KKT rank
-# (defect 1 static / 0 dynamic, :88-90); the rank needs a matrix export ABI v1 does not have, so
+# (defect 1 static / 0 dynamic, :88-90); the rank needs a matrix export ABI v1.1 does not have, so
 # the mirror reproduces the convergence assertions and the printed tip deflections.
-# Mode 2 (RotationControl) is impossible through ABI v1 -- see mirror_dynamic.SKIPPED.
+# Mode 3 (RotationControl) is expressible since ABI v1.1, but its only assertion is that rank
+# check, so there is nothing extra for the mirror to reproduce (see mirror_dynamic's note).
 # ---------------------------------------------------------------------------------------------
 def test_bearing_chain_matches_the_cpp_assertions():
     results = bearing_chain_results()
@@ -238,7 +492,7 @@ def test_bearing_chain_matches_the_cpp_assertions():
     # equilibrium branch is the same; the C++ value differs by 2.5e-4 along that null direction.
     static = results["static"]
     assert abs(static["tip_uz"] - BEARING_EXPECTED["static"][1]) < 1e-3
-    # The third C++ mode (RotationControl) is not expressible through ABI v1 (SKIPPED).
+    # The third C++ mode (RotationControl) only asserts a KKT rank that needs a matrix export.
 
 
 # ---------------------------------------------------------------------------------------------
@@ -271,8 +525,8 @@ def test_hub_multi_blade_matches_the_cpp_assertions():
 #   if (dyn && !r.converged) ...        dynamic must converge                    (:45)
 #   if (!dyn && r.converged) ...        static must be singular                  (:46)
 # Discretisation: the C++ test places its 5 nodes at uniform s with a 2-point custom rule;
-# ABI v1 always uses GLL nodes, so only the qualitative assertions are reproduced (the C++
-# binary prints dynamic tip uz = 1.890122, the mirror reports its own converged value).
+# the C ABI always builds GLL nodes from a reference axis, so only the qualitative assertions are
+# reproduced (the C++ binary prints dynamic tip uz = 1.890122, the mirror reports its own value).
 # ---------------------------------------------------------------------------------------------
 def test_revolute_joint_static_is_singular_and_dynamic_converges():
     results = revolute_joint_results()

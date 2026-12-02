@@ -8,9 +8,16 @@ repository's ``build/libgebt.so`` -> ``ctypes.util.find_library("gebt")``.
 Object model
 ------------
 * :class:`Model` -- geometry/topology/constraint definitions; frozen by :meth:`Model.finalize`.
+  ABI v1.1 adds standalone nodes (:meth:`Model.add_node`), point masses
+  (:meth:`Model.add_mass_element`), axial springs (:meth:`Model.add_spring_element`) and the
+  :class:`RotationControl` constraint kind.
 * :class:`System` -- one simulation, a private snapshot of a finalized model.  One model can
   create any number of independent systems.
 * :class:`Simulation` -- convenience shell holding one model plus one system (context manager).
+
+Node numbering (ABI v1.1): standalone nodes come first (``0 .. n-1``, in ``add_node`` order),
+then every beam node in body order.  ``Model.add_node`` returns that final global id; the beam
+node ids are available through ``Model.body_node_range(body)`` / ``root_node`` / ``tip_node``.
 
 Node states come back as a ``(num_nodes,)`` numpy structured array (:data:`NODE_DTYPE`, 264 B
 per record) with named fields ``id``, ``position``, ``displacement``, ``velocity``,
@@ -54,6 +61,8 @@ are independent and may be stepped concurrently).
 
 from ._capi import (
     ABI_VERSION,
+    CONSTRAINT_KIND_NAMES,
+    CONSTRAINT_KINDS,
     GEBT_ABI_VERSION,
     GEBT_ERROR_MESSAGE_MAX,
     NODE_COLUMNS,
@@ -85,19 +94,22 @@ from ._model import (
     Prescribed,
     RevoluteJoint,
     RigidJoint,
+    RotationControl,
     Simulation,
     SolutionParams,
     StepResult,
     System,
 )
 
-__version__ = "1.0"
+__version__ = "1.1"
 
 __all__ = [
     # version / loading
     "ABI_VERSION",
     "GEBT_ABI_VERSION",
     "GEBT_ERROR_MESSAGE_MAX",
+    "CONSTRAINT_KINDS",
+    "CONSTRAINT_KIND_NAMES",
     "abi_version",
     "load_library",
     "loaded_library_path",
@@ -122,6 +134,7 @@ __all__ = [
     "Prescribed",
     "RigidJoint",
     "RevoluteJoint",
+    "RotationControl",
     # exceptions
     "GebtError",
     "GebtInvalidArgumentError",

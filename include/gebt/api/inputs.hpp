@@ -110,6 +110,28 @@ struct RootInput {
 
     /// Prescribed root displacement used when `prescribe` is true. Identity == clamped.
     Pose prescribed_displacement{0., 0., 0., 1., 0., 0., 0.};
+
+    /// WHETHER `velocity` ALSO SETS THE INITIAL ACCELERATION of the rigid-body field.
+    ///
+    /// Every node of a body placed in space gets the velocity/acceleration of a rigid body turning
+    /// about the root, with r = (x0 + u0) - root_location:
+    ///
+    ///   velocity_sets_acceleration == true  (DEFAULT, unchanged v1.0 behaviour)
+    ///       v0  = velocity + omega x r
+    ///       vd0 = acceleration + alpha x r + omega x (omega x r)     <- includes the centripetal term
+    ///
+    ///   velocity_sets_acceleration == false
+    ///       v0  = velocity + omega x r                               <- unchanged
+    ///       vd0 = acceleration + alpha x r                           <- NO centripetal term
+    ///
+    /// WHY THIS FLAG EXISTS: the reference implementation's tests sometimes set ONLY a root
+    /// velocity (kynema's `SetRootVelocity`) and leave the root acceleration at zero, then expect
+    /// every node's initial acceleration to be zero as well. The rigid-body field would otherwise
+    /// inject omega x (omega x r), which is a different initial condition and shows up in the first
+    /// step's dynamics. `false` reproduces "only the velocity was given"; `SetRootAcceleration`
+    /// still adds the tangential alpha x r term, and with the default acceleration == 0 the whole
+    /// vd0 is exactly zero.
+    bool velocity_sets_acceleration{true};
 };
 
 /// Everything needed to build one beam body. The builder consumes this; the interface keeps a copy
@@ -149,6 +171,36 @@ struct BeamInput {
 
     /// Root boundary condition and initial motion.
     RootInput root{};
+};
+
+//------------------------------------------------------------------------------
+// Standalone nodes, point masses and springs (v1.1)
+//------------------------------------------------------------------------------
+
+/// One STANDALONE node: a node that belongs to no beam element. It is the node-side half of the
+/// mass/spring/rotation-control features, and it is also useful on its own for a hub node, a
+/// support point, or an extra node a constraint is attached to.
+///
+/// NUMBERING: standalone nodes are numbered FIRST, in the order InterfaceBuilder::AddNode was
+/// called, i.e. 0 .. NodeCount()-1; the beam nodes follow in body order. InterfaceBuilder::AddNode
+/// returns that final id at call time, so an id can be stored and used before Build() runs.
+/// Each standalone node costs a full 6 dofs (all components active), like a beam node.
+///
+/// The initial motion is given PER NODE, not as a rigid-body field: unlike a beam root there is no
+/// implied rotation about a common point, so v0/vd0 are stored verbatim.
+struct NodeInput {
+    /// Reference pose [x, y, z, qw, qx, qy, qz]. Default-constructed is all-zero, which the
+    /// conversion treats as the identity quaternion (types.hpp: [w, x, y, z], scalar first).
+    Pose x0{};
+
+    /// Initial displacement/rotation relative to x0: [ux, uy, uz, qw, qx, qy, qz].
+    Pose u0{};
+
+    /// Initial velocity [vx, vy, vz, wx, wy, wz], global frame.
+    Vector6 v0{};
+
+    /// Initial acceleration [ax, ay, az, alpha_x, alpha_y, alpha_z], global frame.
+    Vector6 vd0{};
 };
 
 //------------------------------------------------------------------------------
@@ -212,12 +264,18 @@ struct SolutionInput {
 //------------------------------------------------------------------------------
 
 /// Which constraint to place. Values mirror gebt::ConstraintType (model/model.hpp:41-46)
-/// one-for-one, so no lookup table is needed.
+/// one-for-one, so no lookup table is needed. Existing values are never renumbered; new kinds are
+/// appended so a stored value keeps its meaning.
 enum class ConstraintKind : std::uint8_t {
     Fixed,          ///< 6 rows: clamp one node  (ConstraintType::FixedBC)
     Prescribed,     ///< 6 rows: drive one node  (ConstraintType::PrescribedBC)
     RigidJoint,     ///< 6 rows: weld two nodes  (ConstraintType::RigidJoint)
-    RevoluteJoint   ///< 5 rows: hinge two nodes (ConstraintType::RevoluteJoint)
+    RevoluteJoint,  ///< 5 rows: hinge two nodes (ConstraintType::RevoluteJoint)
+    RotationControl  ///< 6 rows: as RigidJoint, but the relative rotation about `axis` is driven by
+                     ///< ConstraintInput::control (ConstraintType::RotationControl). This is what
+                     ///< pins the otherwise-undetermined spin of a revolute joint, and what makes a
+                     ///< static revolute model well posed; kynema uses it for blade pitch and the
+                     ///< yaw bearing (turbine.cpp:419, :474).
 };
 
 /// A constraint, described by NODE INDICES.
@@ -264,6 +322,14 @@ struct ConstraintInput {
     /// Prescribed only: enforced relative rotation at node_a, [w, x, y, z].
     Quaternion prescribed_q{1., 0., 0., 0.};
 
+    /// RotationControl only: the commanded angle, in RADIANS, of the relative rotation about `axis`
+    /// (base -> target). This is the initial value; BeamInterface::SetConstraintControl updates it
+    /// between steps. The core reads it through a pointer on every residual evaluation, so changing
+    /// it does not require rebuilding the model. `derive_offset` has the same meaning as for the
+    /// joints (below); the axis is normalised by the constraint itself, exactly like the low-level
+    /// Model::AddRotationControl, and a zero axis is not rejected here.
+    double control{0.};
+
     // Convenience factories: they keep the constraint call sites to one readable line and keep
     // ConstraintInput an aggregate (no constructors).
     /// Clamp `node`.
@@ -275,6 +341,10 @@ struct ConstraintInput {
     /// Hinge base to target about `axis` (in the base node's reference frame).
     static ConstraintInput RevoluteJoint(std::size_t base, std::size_t target,
                                          const Vector3& axis) noexcept;
+    /// Pin the relative rotation about `axis` to `control` radians. The X0 offset is derived from
+    /// the reference geometry unless `derive_offset` is cleared afterwards, like the joints.
+    static ConstraintInput RotationControl(std::size_t base, std::size_t target,
+                                           const Vector3& axis, double control = 0.) noexcept;
 };
 
 //------------------------------------------------------------------------------

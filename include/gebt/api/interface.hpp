@@ -184,7 +184,9 @@ public:
 
     //---- node data ------------------------------------------------------------------------------
 
-    /// @brief Number of nodes in the whole model. kynema equivalent: Blade::nodes.size().
+    /// @brief Number of nodes in the whole model: the standalone nodes added through
+    /// InterfaceBuilder::AddNode first (ids 0 .. n-1), then every beam node. kynema equivalent:
+    /// Blade::nodes.size().
     [[nodiscard]] std::size_t NumNodes() const noexcept;
 
     /// @brief Number of beam bodies.
@@ -318,6 +320,27 @@ public:
      * "prescribed root motion was not enabled", blade_interface.cpp:106)
      */
     void SetConstraintDisplacement(std::size_t constraint, const Pose& u);
+
+    /**
+     * @brief Updates a RotationControl constraint's commanded angle at run time.
+     *
+     * @param constraint id returned by AddConstraint, for a ConstraintKind::RotationControl
+     * @param value commanded relative rotation about the constraint's axis. RADIANS.
+     *
+     * The core reads the value through a pointer on every residual evaluation
+     * (model/model.hpp:95-110, `Constraint::control`), so this is the intended way to drive a pitch
+     * or yaw bearing between steps. The facade stores that value in stable storage owned by the
+     * interface, so the pointer never dangles even as more constraints are added.
+     *
+     * NOT PART OF SaveState()/RestoreState(): the commanded angle is an EXTERNAL INPUT, not part of
+     * the state. kynema's rollback behaves the same way -- restoring a state restores x/v/vd and the
+     * multipliers, never the drive signal the caller is holding. A caller that wants a
+     * synchronised angle must set it after RestoreState() themselves.
+     *
+     * @throws std::out_of_range if the id is not a RotationControl constraint, or is out of range.
+     * @throws std::runtime_error if the interface was moved from.
+     */
+    void SetConstraintControl(std::size_t constraint, double value);
 
     /// @brief The multiplier (constraint force) of each row of the given constraint.
     /// Empty if the id is invalid. Useful for reaction-force output.

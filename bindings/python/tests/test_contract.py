@@ -1,8 +1,10 @@
-"""Contract tests for the libgebt Python API.
+"""Contract tests for the libgebt Python API (C ABI v1.1).
 
 Covers the C ABI contract (as far as Python can observe it): ABI version and frozen layout,
 status-code -> exception mapping, model freeze, index/buffer errors, non-convergence semantics,
-independent systems from one model, save/restore, handle lifetime and the four constraint kinds.
+independent systems from one model, save/restore, handle lifetime, the five constraint kinds and
+the v1.1 additions (standalone nodes, mass/spring elements, RotationControl, the initial-condition
+decomposition flag).
 """
 
 from __future__ import annotations
@@ -26,10 +28,27 @@ FROZEN_SIZES = {
     "NodeData": 264,
     "NodeLoads": 48,
     "Section": 600,
-    "BeamInput": 352,
+    "BeamInput": 360,
     "Params": 96,
     "StepResult": 80,
-    "Constraint": 152,
+    "Constraint": 160,
+    "MassElement": 312,
+    "SpringElement": 48,
+}
+
+#: v1.1 field offsets that Python must observe (from include/gebt/gebt_c.h).
+FROZEN_OFFSETS = {
+    "BeamInput": {"element_order": 16, "root_velocity_sets_acceleration": 352},
+    "Constraint": {"kind": 16, "control": 152},
+    "NodeInput": {"x0": 0, "u0": 56, "v0": 112, "vd0": 160, "s": 208},
+    "MassElement": {"h": 0, "node": 16, "M_star": 24},
+    "SpringElement": {
+        "h": 0,
+        "node0": 16,
+        "node1": 24,
+        "stiffness": 32,
+        "undeformed_length": 40,
+    },
 }
 
 NODE_FIELD_OFFSETS = {
@@ -43,11 +62,12 @@ NODE_FIELD_OFFSETS = {
 
 
 def test_abi_version():
-    assert gebt.abi_version() == 0x00010000
+    assert gebt.ABI_VERSION == gebt.GEBT_ABI_VERSION == 0x00010001
+    assert gebt.abi_version() == 0x00010001
 
 
 def test_frozen_layout():
-    """ctypes structs and NODE_DTYPE must match the frozen ABI v1 layout in gebt_c.h."""
+    """ctypes structs and NODE_DTYPE must match the frozen ABI v1.1 layout in gebt_c.h."""
     for name, expected in FROZEN_SIZES.items():
         assert ctypes.sizeof(getattr(_capi, name)) == expected, name
     assert ctypes.sizeof(_capi.NodeData) == 264
@@ -56,6 +76,14 @@ def test_frozen_layout():
     assert tuple(gebt.NODE_DTYPE.names) == tuple(gebt.NODE_FIELDS)
     for field, offset in NODE_FIELD_OFFSETS.items():
         assert gebt.NODE_DTYPE.fields[field][1] == offset, field
+    for name, offsets in FROZEN_OFFSETS.items():
+        ctype = getattr(_capi, name)
+        for field, offset in offsets.items():
+            assert getattr(ctype, field).offset == offset, f"{name}.{field}"
+    # v1.1 constraint kinds: the descriptor's kind field must agree with the mapping.
+    assert gebt.CONSTRAINT_KINDS["rotation_control"] == 4
+    assert gebt.CONSTRAINT_KIND_NAMES[4] == "rotation_control"
+    assert set(gebt.CONSTRAINT_KINDS.values()) == {0, 1, 2, 3, 4}
 
 
 def test_model_rejects_zero_time_step():
@@ -463,3 +491,280 @@ def test_prescribed_root_and_optional_root_fields(make_model, add_standard_beam)
         assert sim.step().converged
         root = sim.node_states()[0]
         np.testing.assert_allclose(root["displacement"][:3], [0.01, 0.0, 0.0], atol=1e-12)
+
+
+# ---------------------------------------------------------------------------------------------
+# ABI v1.1: standalone nodes, mass/spring elements, RotationControl, initial-condition flag
+# ---------------------------------------------------------------------------------------------
+def _rotation_about_z(state: np.void) -> float:
+    """Relative rotation angle about +z from a node record's displacement quaternion."""
+    return 2.0 * float(np.arctan2(state["displacement"][6], state["displacement"][3]))
+
+
+def test_add_node_numbering_precedes_beam_nodes(make_model, add_standard_beam):
+    """Standalone nodes are numbered 0..n-1 first; beam nodes follow, so the beam root is id 2."""
+    with ExitStack() as stack:
+        model = stack.enter_context(make_model())
+        assert model.add_node() == 0
+        assert model.add_node(x0=(1.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0)) == 1
+        assert model.num_standalone_nodes == 2
+        assert model.standalone_nodes == [0, 1]
+
+        body = add_standard_beam(model, element_order=4)
+        assert body == 0
+        assert model.body_node_range(body) == (2, 7)  # 2 standalone + 5 beam nodes
+        assert model.root_node(body) == 2
+        assert model.tip_node(body) == 6
+        assert model.body_nodes(body) == [2, 3, 4, 5, 6]
+        assert model.num_bodies == 1
+
+        model.finalize()
+        assert model.num_nodes == 7
+        sim = stack.enter_context(model.system())
+        states = sim.node_states()
+        assert states["id"].tolist() == list(range(7))
+        # A standalone node stores x0/u0 verbatim (no rigid-body decomposition).
+        np.testing.assert_allclose(states[1]["position"][:3], [1.0, 0.0, -1.0], atol=0.0)
+        np.testing.assert_allclose(
+            states[1]["displacement"], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], atol=0.0
+        )
+
+        # The clone keeps the standalone-node accounting.
+        clone = stack.enter_context(model.clone())
+        assert clone.num_standalone_nodes == 2
+        assert clone.body_node_range(0) == (2, 7)
+        assert stack.enter_context(clone.system()).num_nodes == 7
+
+        # A standalone node added AFTER a beam still gets id 0 (standalone nodes come first).
+        other = stack.enter_context(make_model())
+        add_standard_beam(other)
+        assert other.add_node() == 0
+        assert other.body_node_range(0) == (1, 6)
+        other.finalize()
+        assert other.num_nodes == 6
+
+
+def test_mass_element_and_spring_element(make_model):
+    """Standalone mass + axial spring: build, trajectory, and finalize-time validation."""
+    with ExitStack() as stack:
+        model = stack.enter_context(
+            make_model(
+                dynamic=True,
+                dt=1e-3,
+                rho_inf=0.5,
+                max_iter=15,
+                atol=1e-10,
+                rtol=1e-8,
+                static_load_retries=1,
+                gravity=(0.0, 0.0, -9.81),
+            )
+        )
+        support = model.add_node()
+        mass_node = model.add_node(x0=(0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0))
+        mass = np.zeros((6, 6))
+        np.fill_diagonal(mass, [2.0, 2.0, 2.0, 0.5, 0.5, 0.5])
+        assert model.add_mass_element(mass_node, mass) is model  # chainable
+        assert model.add_spring_element(support, mass_node, 50.0, 1.0) is model
+        assert model.add_constraint(gebt.Fixed(support)) == 0
+        model.finalize()
+        assert model.num_nodes == 2
+
+        sim = stack.enter_context(model.system())
+        assert sim.num_nodes == 2
+        # A standalone node stores vd0 verbatim: gravity is applied by the solver, not the state.
+        np.testing.assert_allclose(sim.node_states()[1]["acceleration"], np.zeros(6), atol=0.0)
+        for _ in range(20):
+            assert sim.step().converged
+        moved = sim.node_states()[1]["displacement"][:3]
+        assert np.isfinite(moved).all()
+        assert np.linalg.norm(moved) > 1e-3  # the mass actually falls under gravity
+        # The support is clamped by the Fixed constraint.
+        np.testing.assert_allclose(sim.node_states()[0]["displacement"][:3], np.zeros(3), atol=1e-12)
+
+        # A mass naming a node that does not exist -> finalize reports -2 (out of range).
+        bad = stack.enter_context(make_model())
+        bad.add_node()
+        bad.add_node()
+        bad.add_mass_element(5, [float(index) for index in range(36)])  # flat 36 row-major
+        with pytest.raises(gebt.GebtRangeError) as info:
+            bad.finalize()
+        assert isinstance(info.value, IndexError)
+        assert "mass element" in str(info.value).lower()
+        assert bad.finalized is False  # a failed finalize does not freeze the model
+
+        # A spring from a node to itself -> finalize reports -1 (invalid argument).
+        bad = stack.enter_context(make_model())
+        bad.add_node()
+        bad.add_node()
+        bad.add_spring_element(1, 1, 1.0, 1.0)
+        with pytest.raises(gebt.GebtInvalidArgumentError) as info:
+            bad.finalize()
+        assert isinstance(info.value, ValueError)
+        assert "spring" in str(info.value).lower()
+
+        # Wrong matrix sizes are rejected before the C call.
+        with pytest.raises(ValueError):
+            bad.add_mass_element(0, np.eye(3))
+        with pytest.raises(ValueError):
+            bad.add_mass_element(0, np.zeros(35))
+        with pytest.raises(gebt.GebtRangeError):
+            bad.add_mass_element(-1, np.eye(6))
+        with pytest.raises(gebt.GebtRangeError):
+            bad.add_spring_element(-1, 0, 1.0, 1.0)
+
+        # After finalize the new add_* entry points are frozen (-8).
+        frozen = stack.enter_context(make_model())
+        frozen.add_node()
+        frozen.finalize()
+        with pytest.raises(gebt.GebtModelFrozenError):
+            frozen.add_node()
+        with pytest.raises(gebt.GebtModelFrozenError):
+            frozen.add_mass_element(0, np.eye(6))
+        with pytest.raises(gebt.GebtModelFrozenError):
+            frozen.add_spring_element(0, 0, 1.0, 1.0)
+
+
+def test_rotation_control_and_set_constraint_control(make_model, add_standard_beam):
+    """kind 4: the descriptor's control field and the run-time setter drive the relative angle."""
+    with ExitStack() as stack:
+        model = stack.enter_context(
+            make_model(
+                dt=1e-2, rho_inf=0.9, max_iter=15, atol=1e-10, rtol=1e-8, static_load_retries=1
+            )
+        )
+        base = model.add_node()
+        body = add_standard_beam(
+            model,
+            element_order=1,
+            quadrature="gauss-lobatto",
+            style="segmented",
+            section_refinement=0,
+            root="free",
+        )
+        root = model.root_node(body)
+        tip = model.tip_node(body)
+        assert (base, root, tip) == (0, 1, 2)
+
+        # The descriptor conversion sets kind 4, the axis and the control field.
+        descriptor = gebt.RotationControl(base, root, axis=(0.0, 0.0, 1.0), control=0.3).to_c()
+        assert descriptor.kind == gebt.CONSTRAINT_KINDS["rotation_control"] == 4
+        assert descriptor.node_a == base and descriptor.node_b == root
+        assert descriptor.control == 0.3
+        assert descriptor.derive_offset == 1
+        assert [descriptor.axis.v[i] for i in range(3)] == [0.0, 0.0, 1.0]
+
+        assert model.add_constraint(gebt.Fixed(base)) == 0
+        control = model.add_constraint(
+            gebt.RotationControl(base, root, axis=(0.0, 0.0, 1.0), control=0.0)
+        )
+        assert control == 1
+        model.finalize()
+        assert model.num_nodes == 3
+
+        sim = stack.enter_context(model.system())
+        assert sim.num_constraint_rows == 12  # Fixed (6) + RotationControl (6)
+        for step in range(1, 6):
+            target = 0.1 * step
+            sim.set_constraint_control(control, target)
+            assert sim.step().converged
+            states = sim.node_states()
+            assert _rotation_about_z(states[root]) == pytest.approx(target, abs=1e-12)
+            assert abs(states[root]["displacement"][4]) <= 1e-12  # qx
+            assert abs(states[root]["displacement"][5]) <= 1e-12  # qy
+        # The beam responds: the tip swings, it does not just sit at the commanded root angle.
+        assert np.linalg.norm(sim.node_states()[tip]["displacement"][:3]) > 1e-4
+
+        # Error contract: unknown id, another kind and a negative id are all range errors.
+        with pytest.raises(gebt.GebtRangeError):
+            sim.set_constraint_control(99, 0.1)
+        with pytest.raises(gebt.GebtRangeError) as info:
+            sim.set_constraint_control(0, 0.1)  # a Fixed constraint
+        assert isinstance(info.value, IndexError)
+        with pytest.raises(gebt.GebtRangeError):
+            sim.set_constraint_control(-1, 0.1)
+
+        # Simulation forwards the setter to its system.
+        sim.close()
+        simulation = stack.enter_context(gebt.Simulation(model))
+        simulation.set_constraint_control(control, 0.25)
+        assert simulation.step().converged
+        np.testing.assert_allclose(
+            _rotation_about_z(simulation.node_states()[root]), 0.25, atol=1e-12
+        )
+
+
+def test_rotation_control_initial_value_from_descriptor(make_model, add_standard_beam):
+    """Without any setter call, the descriptor's control field drives the first step."""
+    with ExitStack() as stack:
+        model = stack.enter_context(
+            make_model(
+                dt=1e-2, rho_inf=0.9, max_iter=15, atol=1e-10, rtol=1e-8, static_load_retries=1
+            )
+        )
+        base = model.add_node()
+        body = add_standard_beam(
+            model,
+            element_order=1,
+            quadrature="gauss-lobatto",
+            style="segmented",
+            section_refinement=0,
+            root="free",
+        )
+        root = model.root_node(body)
+        model.add_constraint(gebt.Fixed(base))
+        model.add_constraint(gebt.RotationControl(base, root, axis=(0.0, 0.0, 1.0), control=0.3))
+        model.finalize()
+        sim = stack.enter_context(model.system())
+        assert sim.step().converged
+        np.testing.assert_allclose(_rotation_about_z(sim.node_states()[root]), 0.3, atol=1e-12)
+
+
+def test_root_velocity_sets_acceleration_flag(make_model, add_standard_beam):
+    """v1.1 initial-condition decomposition: flag=False omits the centripetal acceleration."""
+    omega = 2.0
+    length = 10.0
+
+    def build(flag):
+        model = make_model(dt=1e-3)
+        kwargs = {} if flag is None else {"root_velocity_sets_acceleration": flag}
+        add_standard_beam(
+            model,
+            length=length,
+            element_order=4,
+            root="free",
+            root_velocity=[0.0, 0.0, 0.0, 0.0, 0.0, omega],
+            **kwargs,
+        )
+        model.finalize()
+        sim = model.system()
+        try:
+            return sim.node_states()
+        finally:
+            sim.close()
+            model.close()
+
+    centripetal = build(True)
+    velocity_only = build(False)
+    default = build(None)  # omitted: must keep the old (v1.0) rigid-body field
+    assert len(centripetal) == 5
+
+    for node in range(len(centripetal)):
+        x = centripetal[node]["position"][0]
+        y = centripetal[node]["position"][1]
+        expected_velocity = np.array([-omega * y, omega * x, 0.0, 0.0, 0.0, omega])
+        expected_acceleration = np.array([-omega * omega * x, -omega * omega * y, 0.0, 0.0, 0.0, 0.0])
+        # The velocity field is the same in both modes (omega x r, plus the root angular rate).
+        np.testing.assert_allclose(centripetal[node]["velocity"], expected_velocity, atol=1e-14)
+        np.testing.assert_allclose(velocity_only[node]["velocity"], expected_velocity, atol=1e-14)
+        np.testing.assert_allclose(default[node]["velocity"], expected_velocity, atol=1e-14)
+        # flag != 0 (and the default): full rigid-body field, centripetal term included.
+        np.testing.assert_allclose(
+            centripetal[node]["acceleration"], expected_acceleration, atol=1e-14
+        )
+        np.testing.assert_allclose(default[node]["acceleration"], expected_acceleration, atol=1e-14)
+        # flag == 0: velocity-only, so a zero root acceleration means zero nodal acceleration.
+        np.testing.assert_allclose(velocity_only[node]["acceleration"], np.zeros(6), atol=1e-14)
+
+    # The two modes must actually differ at the tip: |w x (w x r)| = omega^2 * length.
+    tip_difference = centripetal[-1]["acceleration"][0] - velocity_only[-1]["acceleration"][0]
+    np.testing.assert_allclose(tip_difference, -omega * omega * length, atol=1e-12)

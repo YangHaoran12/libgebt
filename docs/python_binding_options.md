@@ -5,7 +5,15 @@
 > **基线时点（数据采集于 2026-11-30）**：下文的"`api/` 零实现、无 C 符号、81 个 `gebt::` 符号外泄"
 > 是起草时实测的状态，选型结论（ctypes over C ABI）不因此改变。实现后：`gebt::api` 门面
 > （`src/api/`）与 C ABI v1（`include/gebt/gebt_c.h`、`src/api/c_api.cpp`）均已实现，`ctest`
-> 36/36（测试清理后；原 40/40）；导出符号数与 `install()`/SONAME 状态已变化，打包时需重新统计，不沿用本文数字。
+> 38/38（C ABI v1.1；测试清理后曾为 36/36，原 40/40）；导出符号数与 `install()`/SONAME 状态已变化，打包时需重新统计，不沿用本文数字。
+>
+> **修订（2026-12-02，Python 包 ABI v1.1）**：Python 侧已同步到 C ABI **v1.1**（`GEBT_ABI_VERSION
+> == 0x00010001`）。新增 `Model.add_node` / `add_mass_element` / `add_spring_element`、
+> `gebt.RotationControl`（约束 kind 4）与 `System.set_constraint_control`，`add_beam` 增加
+> `root_velocity_sets_acceleration=True` 参数；节点编号改为"独立节点 0..n-1 在前、梁节点在后"。
+> 镜像/parity 同步后 pytest 为 **92 passed / 5 skipped**，9 个 golden 严格复现、18 个算例
+> 跨语言逐位一致（`0.0`）。详见 `bindings/python/README.md` 的 "ABI v1.1 additions" 一节与
+> `bindings/python/tests/PARITY.md`。
 
 **事实基线（2026-11-30 实测）：`bindings/python/gebt.py` 38 行，只有 `CDLL` 查找器（`GEBT_LIB` → `build/libgebt.so` → `find_library("gebt")`，`gebt.py:14-27`），无 C 符号可用；`include/gebt/api/*` 共 1274 行、零实现（`nm -D libgebt.so` 中 `gebt::api` 符号数为 0）；`CMakeLists.txt` 有 `BUILD_SHARED_LIBS`（L16）但**无任何 `install()` 规则**，`project()` 无 `VERSION`（L2），生成的 SONAME 为无版本 `libgebt.so`，并有 81 个 `gebt::` C++ 符号与 Eigen 模板外泄；14 个 `xval/golden/*.tsv` 与 14 个 `tests/xval_*.cpp` 一一对应。
 
@@ -43,8 +51,12 @@ pybind11/cffi，也没有构建期依赖。热点若真出现（需 profile 证�
 
 **两级对象模型 + 便捷壳**（对应 C 的两个句柄）：
 
-- `gebt.Model` = `gebt_model`：几何/拓扑/约束**定义**。`add_beam`/`add_constraint` 之后
-  `finalize()` 冻结；冻结后仍可反复 `system()`，每个 system 是 model 的深拷贝快照。
+- `gebt.Model` = `gebt_model`：几何/拓扑/约束**定义**。`add_beam`/`add_node`/
+  `add_mass_element`/`add_spring_element`/`add_constraint` 之后 `finalize()` 冻结；冻结后仍可
+  反复 `system()`，每个 system 是 model 的深拷贝快照。ABI v1.1 的独立节点编号为 `0..n-1`
+  且位于所有梁节点之前（`add_node` 直接返回最终全局 id），`body_node_range`/`root_node`/
+  `tip_node` 会加上该偏移；`add_mass_element`/`add_spring_element` 的节点越界或弹簧自连接由
+  `finalize()` 报 `-2`/`-1`（对应 `GebtRangeError`/`GebtInvalidArgumentError`）。
 - `gebt.System` = `gebt_system`：一次仿真。同一 model 可开任意多个，互不共享（步进一个不会
   影响另一个）；system 在 `Model.close()` 之后仍有效（C 侧是快照）。
 - `gebt.Simulation(model)`：便捷壳，内部持 Model+System（model 未 finalize 则自动 finalize），
@@ -85,7 +97,8 @@ model.add_beam(
     root="fixed",                                      # "fixed" | "free" | ("prescribed", u7)
 )
 model.add_constraint(gebt.RevoluteJoint(node_a=5, node_b=6, axis=(0, 0, 1)))
-# also: gebt.Fixed(node), gebt.Prescribed(node, u=(3,), q=(4,) wxyz), gebt.RigidJoint(a, b)
+# also: gebt.Fixed(node), gebt.Prescribed(node, u=(3,), q=(4,) wxyz), gebt.RigidJoint(a, b),
+#       gebt.RotationControl(a, b, axis=(0, 0, 1), control=0.0)   # ABI v1.1, kind 4
 model.finalize()
 
 sim = model.system()                     # many systems per model; model frozen but reusable
@@ -99,10 +112,49 @@ sim.save(); sim.restore()
 sim.close(); model.close()               # idempotent; both support `with`
 ```
 
-**实现状态（2026-12-02）**：已在 `bindings/python/gebt/` 实现（`__init__.py` 公开 API、
-`_capi.py` ctypes 结构/加载/异常、`_model.py` Model/System/Simulation），
-`pytest bindings/python/tests` 全绿；`dynamic_composite` golden 经 Python API 复现，最差
-`|Δ| ≈ 5.3e-10`（200 步，判据 `|Δ| ≤ atol + rtol|g|`）。布局与状态码的权威定义仍是
+ABI v1.1 追加（不改既有调用形状，`add_beam` 默认值保持旧数值）：
+
+```python
+# 独立节点 + 点质量 + 轴向弹簧（可单独构成无梁模型）
+support = model.add_node()                                            # 全局 id 0（独立节点在前）
+body    = model.add_node(x0=(0, 0, -1, 1, 0, 0, 0), v0=(0,)*6, vd0=(0,)*6)   # id 1
+model.add_mass_element(body, np.diag([2, 2, 2, 0.5, 0.5, 0.5]))       # 6x6 或 36 个行主序 float
+model.add_spring_element(support, body, stiffness=50.0, undeformed_length=1.0)
+model.add_constraint(gebt.Fixed(support))
+
+# RotationControl：控制角是外部输入（save/restore 不回滚），下一步按最后一次写入求解
+cid = model.add_constraint(gebt.RotationControl(0, 1, axis=(0, 0, 1), control=0.3))
+model.finalize()
+sim = model.system()
+for step in range(1, 11):
+    sim.set_constraint_control(cid, 0.1 * 0.01 * step)   # rad; 非法 id / 非 kind 4 -> GebtRangeError
+    sim.step()
+
+# 初值分解：True（默认）= v1.0 刚体场（含向心项）；False = velocity-only（vd0 只来自显式加速度）
+model.add_beam(..., root_velocity=[0, 0, 0, 0, 0, 2.0], root_velocity_sets_acceleration=False)
+```
+
+**实现状态（2026-12-02，ABI v1.1）**：已在 `bindings/python/gebt/` 实现（`__init__.py` 公开 API、
+`_capi.py` ctypes 结构/加载/异常、`_model.py` Model/System/Simulation），并同步到 C ABI v1.1：
+`_capi.py` 断言 360 B `BeamInput`（`root_velocity_sets_acceleration` @352）、160 B
+`Constraint`（`control` @152）、216 B `NodeInput`、312 B `MassElement`、48 B `SpringElement`，
+绑定 `gebt_model_add_node`/`add_mass_element`/`add_spring_element` 与
+`gebt_system_set_constraint_control`；`_model.py` 提供 `Model.add_node`/`add_mass_element`/
+`add_spring_element`、`gebt.RotationControl`、`System.set_constraint_control` 与
+`add_beam(root_velocity_sets_acceleration=True)`。
+
+**测试状态（2026-12-02，ABI v1.1 镜像/parity 更新后）**：`pytest bindings/python/tests` 全绿
+**92 passed / 5 skipped**。9 条 `xval/*.tsv` 轨迹（`test_mirror_dynamic.py` 的
+`rotating_beam_step_convergence` / `rotating_beam_massless` / `rotating_beam_rotation_control` /
+`rotating_beam_compound_rotation` / `mass_external_force` / `precession` / `spring_mass` /
+`rotating_beam_revolute_joint`，外加 `test_golden.py` 的 `dynamic_composite`）按 golden 自带判据
+`|Δ| ≤ atol + rtol|g|` 逐步严格复现，实测最差 1.1e-16…6.5e-9（见 `bindings/python/README.md` 表）；
+此前被 skip 的两条（`xval_rotating_beam`、`xval_massless`）因 v1.1 的
+`root_velocity_sets_acceleration=False` 能精确表达 C++ fixture 的"只给速度"初值而恢复严格比对
+（2.6e-15 / 1.5e-15）。跨语言 parity `test_parity.py` 覆盖 18 个静态/动态算例，经
+`build/gebt_state_dump`（C++ `gebt::api` 门面）对比，本 checkout 每个分量差均为 **0.0**
+（`bindings/python/tests/PARITY.md`）。剩余 5 个 skip 是能力真缺口（关节力矩、3 行球铰、
+系统矩阵导出、twist 数组），逐条写在 `mirror_dynamic.SKIPPED` 里。布局与状态码的权威定义仍是
 `include/gebt/gebt_c.h`；使用/安装说明见 `bindings/python/README.md`。
 
 ## ctypes 实现细节（错误/内存/生命周期）
@@ -122,7 +174,7 @@ sim.close(); model.close()               # idempotent; both support `with`
 - **查找顺序**：`GEBT_LIB` → 包内 `_libs/`（相对 `__file__`）→ `<repo>/build/libgebt.so`（开发树）→ `find_library("gebt")` → 找不到时 `ImportError` 并提示构建命令与 `GEBT_LIB`；加载后立刻校验 `gebt_abi_version()`（`restype = ctypes.c_size_t`）的 major 与 Python 侧期望一致（开发树里的旧 `.so` 是最常见的误加载源）。
 - **CI**：Linux GitHub Actions：Release shared 构建 + `ctest`（现有 14 xval 是正确性 gate）→ `cmake --install /tmp/gebt` → **从 install 前缀（而非 build 树）**跑 `pytest` → `pip wheel` 后在干净 venv 安装再跑一遍；macOS arm64 一条；Windows MSVC 可选（C ABI 只用 `stddef.h`/显式 cdecl 即可支持，需 64 位工具链）；导出符号检查；可选 Julia job 用 `ccall((:gebt_abi_version, lib), Csize_t, ())` 证明 ABI 可移植。
 - **pytest 三层**：①契约层（loader 查找顺序、ABI 版本拒绝、状态码→异常类、closed/double-close、`with`）；②数值层（Python 驱动 case，与 `xval/golden/*.tsv` 比对，解析规则同 `xval/golden.hpp`：`#` 元数据顺序无关、`# tol`/`# columns`/`# step_gap`/`# vector`，行数/列数严格对齐且步号按 `step_gap` 递增，四元数按 `q ~ -q` 归一，判据 `|Δ| ≤ atol + rtol|g|`）；③生命周期/性能层（1e4 步 RSS 不增、单次调用 <5 µs、总开销占墙钟 <5%）。
-- **防漂移**：不为 14 个 case 各写第三份工况定义（现状已是 kynema 生成器与 `tests/xval_*.cpp` 各一份，见 `xval/README.md`）。Python 先只覆盖几何已数据化的 `iea15mw`+2 个解析用例，其余继续由 ctest 门禁；中期把工况参数抽到 `xval/cases/*.tsv` 由 C++/Python 共读，才扩到全 14 例。
+- **防漂移**：不为 14 个 case 各写第三份工况定义（现状已是 kynema 生成器与 `tests/xval_*.cpp` 各一份，见 `xval/README.md`）；Python 镜像一律照抄 C++ 测试的构造并复用同一批 golden。v1.1 后 Python 已严格覆盖 9 个 golden（含此前 skip 的两个旋转梁用例），跨语言 parity 覆盖 18 个静态/动态算例且本 checkout 逐位一致（`0.0`）；剩余 5 个（`xval_generator_torque`、`xval_heavy_top(_regression)`、`xval_beam_damping`、`xval_iea15mw`）仍只由 ctest 门禁，原因记录在 `mirror_dynamic.SKIPPED`。中期把工况参数抽到 `xval/cases/*.tsv` 由 C++/Python 共读，可把最后 5 个也纳入 Python 侧。
 
 ## 与 kynema-fmb 的偏移
 
@@ -135,7 +187,7 @@ sim.close(); model.close()               # idempotent; both support `with`
 ## 验收清单
 
 1. `gebt_c.h` 以 `gcc -std=c99 -fsyntax-only` 通过，无 C++/Eigen/异常类型；所有入口 `extern "C"` + `GEBT_API` + 内部 `catch(...)`。
-2. `gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（0x00010000，`size_t`）；加载器拒绝 major 不匹配的 `.so`；`GEBT_LIB` 指向不存在路径时报错含构建命令。
+2. `gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（v1.1：0x00010001，`size_t`）；加载器拒绝 major 不匹配的 `.so`；`GEBT_LIB` 指向不存在路径时报错含构建命令。
 3. `nm -D --defined-only libgebt.so` 只多出 `gebt_*` 导出，无新增 `gebt::` C++ 符号。
 4. `cmake --install build --prefix /tmp/gebt` 产出 `lib/libgebt.so.0.1.0`+`.so.0`+`.so`、`include/gebt/gebt_c.h`、`lib/cmake/gebt/*.cmake`；从该前缀（非 build 树）`import gebt` 成功。
 5. `pip wheel .` 得到 `py3-none-linux_x86_64`（`auditwheel repair` 后为 `py3-none-manylinux_2_28_x86_64`），内含 `gebt/_libs/libgebt.so.0`，不是 `none-any`；干净 venv 安装后 `pytest` 全绿。

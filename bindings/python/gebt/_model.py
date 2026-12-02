@@ -1,7 +1,8 @@
 """Object model over the libgebt C ABI: ``Model``, ``System`` and the ``Simulation`` shell.
 
 * :class:`Model` wraps ``gebt_model``: geometry, topology and constraint *definitions*.  It can
-  be built with ``add_beam`` / ``add_constraint`` and is frozen by :meth:`Model.finalize`.
+  be built with ``add_beam`` / ``add_node`` / ``add_mass_element`` / ``add_spring_element`` /
+  ``add_constraint`` and is frozen by :meth:`Model.finalize`.
 * :class:`System` wraps ``gebt_system``: one simulation (a private snapshot of a finalized
   model).  Create as many as you want from one model; they share nothing and may be stepped
   independently.  A system stays valid after the model handle is closed.
@@ -33,6 +34,7 @@ __all__ = [
     "Prescribed",
     "RigidJoint",
     "RevoluteJoint",
+    "RotationControl",
 ]
 
 _DOUBLE = ctypes.c_double
@@ -224,6 +226,41 @@ class RevoluteJoint(_ConstraintBase):
         return descriptor
 
 
+@dataclass
+class RotationControl(_ConstraintBase):
+    """As :class:`RigidJoint` (6 rows), but the relative rotation about ``axis`` is driven to
+    ``control`` radians.
+
+    ``control`` is the **initial** commanded angle stored in the constraint descriptor.  It is an
+    EXTERNAL input, not part of the saved solver state: drive it between steps with
+    :meth:`System.set_constraint_control` (``save``/``restore`` does not roll it back).  ``axis``
+    is expressed in the base node's reference frame and need not be normalised (a zero axis is not
+    rejected here; the C side normalises it when it evaluates the residual).
+    """
+
+    node_a: int
+    node_b: int
+    axis: tuple = (0.0, 0.0, 1.0)
+    control: float = 0.0
+    derive_offset: bool = True
+    offset: tuple = (0.0, 0.0, 0.0)
+
+    _KIND = 4
+
+    def __post_init__(self) -> None:
+        self.node_a = _index(self.node_a, "node_a")
+        self.node_b = _index(self.node_b, "node_b")
+        self.axis = _floats(self.axis, 3, "axis")
+        self.control = float(self.control)
+
+    def to_c(self) -> _capi.Constraint:
+        descriptor = self._header_and_nodes(self.node_a, self.node_b)
+        for i in range(3):
+            descriptor.axis.v[i] = float(self.axis[i])
+        descriptor.control = self.control
+        return descriptor
+
+
 @dataclass(frozen=True)
 class _ConstraintRecord:
     """Python-side snapshot of one added constraint: id, kind and initial prescribed pose.
@@ -357,11 +394,18 @@ def _matrix36(value, what: str) -> np.ndarray:
 class Model:
     """Wrapper of one ``gebt_model`` handle.
 
-    Build a model with :meth:`add_beam` / :meth:`add_constraint`, call :meth:`finalize`, then
-    create as many systems as needed with :meth:`system`.  After ``finalize()`` the model is
-    frozen (``add_*`` raises :class:`gebt.GebtModelFrozenError`) but remains usable as a
-    template.  ``dt <= 0`` and other parameter-domain violations raise
-    :class:`gebt.GebtRangeError` (a ``ValueError``/``IndexError``) with the C-side message.
+    Build a model with :meth:`add_beam`, :meth:`add_node`, :meth:`add_mass_element`,
+    :meth:`add_spring_element` and :meth:`add_constraint`, call :meth:`finalize`, then create as
+    many systems as needed with :meth:`system`.  After ``finalize()`` the model is frozen
+    (``add_*`` raises :class:`gebt.GebtModelFrozenError`) but remains usable as a template.
+    ``dt <= 0`` and other parameter-domain violations raise :class:`gebt.GebtRangeError` (a
+    ``ValueError``/``IndexError``) with the C-side message.
+
+    Node numbering (ABI v1.1): every **standalone** node comes first, in :meth:`add_node` order
+    (``0 .. n_standalone-1``), and every beam node follows in body order.  :meth:`add_node` returns
+    that final global id immediately; the beam node ids are pure Python bookkeeping
+    (``body_node_range``) and are only final once no more standalone nodes are added, i.e. at
+    :meth:`finalize`.
 
     Parameters
     ----------
@@ -385,6 +429,9 @@ class Model:
         self._finalized = False
         # Node counts (element_order + 1) per beam, in add order: the pure-Python body/node map.
         self._body_node_counts: list[int] = []
+        # Standalone-node ids, in add order.  The C side numbers them 0..n-1 before every beam
+        # node, so len(_standalone_nodes) is the offset of body 0's first node.
+        self._standalone_nodes: list[int] = []
         self._constraints: list[_ConstraintRecord] = []  # model-level constraints, in add order
         descriptor = _params_to_c(params)
         handle = ctypes.c_void_p()
@@ -402,12 +449,14 @@ class Model:
         finalized: bool,
         body_node_counts=(),
         constraints=(),
+        standalone_nodes=(),
     ) -> "Model":
         model = cls.__new__(cls)
         model._params = params
         model._h = handle
         model._finalized = bool(finalized)
         model._body_node_counts = [int(count) for count in body_node_counts]
+        model._standalone_nodes = [int(identifier) for identifier in standalone_nodes]
         model._constraints = list(constraints)
         return model
 
@@ -458,7 +507,10 @@ class Model:
 
     @property
     def num_nodes(self) -> int:
-        """Number of nodes in the finalized model; ``0`` before finalize."""
+        """Number of nodes in the finalized model; ``0`` before finalize.
+
+        The count includes standalone nodes (which are numbered first) and every beam node.
+        """
         return int(_capi._lib().gebt_model_num_nodes(self._require_handle()))
 
     @property
@@ -466,13 +518,25 @@ class Model:
         """Number of beam bodies added so far (in :meth:`add_beam` order)."""
         return len(self._body_node_counts)
 
+    @property
+    def num_standalone_nodes(self) -> int:
+        """Number of standalone nodes added so far (in :meth:`add_node` order)."""
+        return len(self._standalone_nodes)
+
+    @property
+    def standalone_nodes(self) -> list[int]:
+        """Global ids of the standalone nodes, in :meth:`add_node` order (``0 .. n-1``)."""
+        return list(self._standalone_nodes)
+
     def body_node_range(self, body: int) -> tuple[int, int]:
         """Node id range ``(start, stop)`` owned by beam ``body``, in add order.
 
         A beam with ``element_order = p`` contributes ``p + 1`` nodes, appended when the beam is
-        added, so the node ids of body ``b`` are ``start .. stop - 1``.  This is the numbering the
-        finalized model and every system use; it is pure Python bookkeeping and therefore also
-        available before :meth:`finalize` (ABI v1 exposes no body/node map of its own).
+        added, so the node ids of body ``b`` are ``start .. stop - 1``.  Standalone nodes are
+        numbered first (ABI v1.1), so the range is offset by the number of :meth:`add_node`
+        calls made so far: the ids are final only once the model is finalized.  This is pure
+        Python bookkeeping and therefore also available before :meth:`finalize` (ABI v1 exposes
+        no body/node map of its own).
         """
         index = _index(body, "body")
         if index >= len(self._body_node_counts):
@@ -480,7 +544,8 @@ class Model:
                 f"no beam body with index {index} "
                 f"(the model has {len(self._body_node_counts)} bodies)"
             )
-        start = sum(self._body_node_counts[:index])
+        offset = len(self._standalone_nodes)
+        start = offset + sum(self._body_node_counts[:index])
         return start, start + self._body_node_counts[index]
 
     def body_nodes(self, body: int) -> list[int]:
@@ -511,6 +576,7 @@ class Model:
         root_position=None,
         root_velocity=None,
         root_acceleration=None,
+        root_velocity_sets_acceleration: bool = True,
     ) -> int:
         """Append one beam body and return its body index (0-based, in add order).
 
@@ -541,6 +607,18 @@ class Model:
             Whole-beam placement ``[x, y, z, qw, qx, qy, qz]`` (default identity).
         root_velocity, root_acceleration : 6 floats, optional
             Initial root velocity / acceleration (default zeros).
+        root_velocity_sets_acceleration : bool, default True
+            ABI v1.1 initial-condition decomposition flag (C: ``root_velocity_sets_acceleration``).
+
+            * ``True`` (default: the v1.0 behaviour) - every node's initial acceleration is the
+              full rigid-body field ``root_acceleration + alpha x r + w x (w x r)``, i.e. it
+              includes the centripetal term.
+            * ``False`` - velocity-only: ``v0 = root_velocity + w x r`` is unchanged but
+              ``vd0 = root_acceleration + alpha x r`` has **no** centripetal term, so a zero
+              ``root_acceleration`` starts every node's acceleration at exactly zero.
+
+            ``True`` is the default so existing code keeps its old numerics; pass ``False``
+            explicitly for the velocity-only initial state.
 
         Returns
         -------
@@ -634,6 +712,9 @@ class Model:
         beam.n_ref = len(points)
         beam.sections = ctypes.cast(section_array, ctypes.POINTER(_capi.Section))
         beam.n_sections = section_count
+        # v1.1 explicit flag: the C record has no in-struct initialiser, so 0 (a zero-initialised
+        # record) would select velocity-only.  Write it explicitly in both modes.
+        beam.root_velocity_sets_acceleration = 1 if root_velocity_sets_acceleration else 0
 
         body = ctypes.c_size_t(0)
         status = _capi._lib().gebt_model_add_beam(handle, ctypes.byref(beam), ctypes.byref(body))
@@ -641,16 +722,135 @@ class Model:
         self._body_node_counts.append(order + 1)  # element_order p -> p + 1 nodes
         return int(body.value)
 
+    def add_node(
+        self,
+        *,
+        x0=(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+        u0=(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+        v0=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        vd0=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    ) -> int:
+        """Append one **standalone** node (a node belonging to no beam element) and return its id.
+
+        Standalone nodes are numbered first: the n-th :meth:`add_node` call becomes global node
+        ``n`` regardless of when the beams are added, so the returned id is final and beam node
+        ids of body ``b`` start at ``num_standalone_nodes + sum(nodes of bodies < b)`` (see
+        :meth:`body_node_range`).  A model may consist of standalone nodes alone (mass/spring or
+        constraint-only models).
+
+        The motion is stored **verbatim** (no rigid-body decomposition, unlike a beam root).
+
+        Parameters
+        ----------
+        x0 : 7 floats, optional
+            Reference pose ``[x, y, z, qw, qx, qy, qz]`` (geometry, not state).
+        u0 : 7 floats, optional
+            Initial displacement + rotation relative to ``x0``, quaternion w first; the default is
+            the identity rotation.
+        v0 : 6 floats, optional
+            Initial velocity ``[vx, vy, vz, wx, wy, wz]`` (global frame).
+        vd0 : 6 floats, optional
+            Initial acceleration ``[ax, ay, az, alpha_x, alpha_y, alpha_z]`` (global frame).
+
+        Returns
+        -------
+        int
+            Final global node id (``0 .. num_standalone_nodes - 1``).
+        """
+        handle = self._require_handle()
+        descriptor = _capi.NodeInput()
+        for i, value in enumerate(_pose(x0, "x0")):
+            descriptor.x0.p[i] = float(value)
+        for i, value in enumerate(_pose(u0, "u0")):
+            descriptor.u0.p[i] = float(value)
+        for i, value in enumerate(_floats(v0, 6, "v0")):
+            descriptor.v0[i] = float(value)
+        for i, value in enumerate(_floats(vd0, 6, "vd0")):
+            descriptor.vd0[i] = float(value)
+        descriptor.s = 0.0  # a standalone node has no parametric location; the C side ignores this
+        identifier = ctypes.c_size_t(0)
+        status = _capi._lib().gebt_model_add_node(
+            handle, ctypes.byref(descriptor), ctypes.byref(identifier)
+        )
+        _capi.check_status(status, "gebt_model_add_node", handle=handle)
+        node_id = int(identifier.value)
+        self._standalone_nodes.append(node_id)
+        return node_id
+
+    def add_mass_element(self, node: int, mass) -> "Model":
+        """Attach a point mass / rigid body to ``node`` (standalone or beam node).  Chainable.
+
+        Parameters
+        ----------
+        node : int
+            Global node id.  An id that does not exist is reported by :meth:`finalize` with
+            :class:`gebt.GebtRangeError` (``GEBT_OUT_OF_RANGE``), because beam nodes are only
+            numbered by the finalize pass.
+        mass : 6x6 matrix or 36 floats
+            The 6x6 mass matrix ``M_star`` in the **material** frame, row major, in the same
+            ``[axial, shear1, shear2, bend1, bend2, torsion]`` order as ``gebt_section.mass``.
+            The solver rotates it into the inertial frame with the node's total orientation;
+            ``M_star[0][0]`` is the mass, the first moment is read out of rows/columns 3..5 and
+            the 3x3 block 3..5 is the inertia.
+
+        Returns
+        -------
+        Model
+            ``self`` (so calls can be chained).
+        """
+        handle = self._require_handle()
+        index = _index(node, "node")
+        matrix = _matrix36(mass, "mass")
+        descriptor = _capi.MassElement()
+        descriptor.h.struct_size = ctypes.sizeof(_capi.MassElement)
+        descriptor.h.abi_version = _capi.GEBT_ABI_VERSION
+        descriptor.node = index
+        ctypes.memmove(
+            ctypes.addressof(descriptor.M_star), matrix.ctypes.data, 36 * ctypes.sizeof(_DOUBLE)
+        )
+        status = _capi._lib().gebt_model_add_mass_element(handle, ctypes.byref(descriptor))
+        _capi.check_status(status, "gebt_model_add_mass_element", handle=handle)
+        return self
+
+    def add_spring_element(self, node0: int, node1: int, stiffness: float,
+                           undeformed_length: float) -> "Model":
+        """Attach an axial spring between two nodes.  Chainable.
+
+        The spring acts on the translational dofs only; its force is
+        ``k * (l0 / l - 1) * (x1 - x0 + u1 - u0)`` with ``l = |x1 - x0 + u1 - u0|``, so
+        ``undeformed_length`` is the natural length, not a slack.  Node ids follow the same rule
+        as :meth:`add_mass_element`: an out-of-range id, or ``node0 == node1`` (a spring from a
+        node to itself has no direction), is reported by :meth:`finalize`
+        (:class:`gebt.GebtRangeError` / :class:`gebt.GebtInvalidArgumentError`).
+
+        Returns
+        -------
+        Model
+            ``self`` (so calls can be chained).
+        """
+        handle = self._require_handle()
+        descriptor = _capi.SpringElement()
+        descriptor.h.struct_size = ctypes.sizeof(_capi.SpringElement)
+        descriptor.h.abi_version = _capi.GEBT_ABI_VERSION
+        descriptor.node0 = _index(node0, "node0")
+        descriptor.node1 = _index(node1, "node1")
+        descriptor.stiffness = float(stiffness)
+        descriptor.undeformed_length = float(undeformed_length)
+        status = _capi._lib().gebt_model_add_spring_element(handle, ctypes.byref(descriptor))
+        _capi.check_status(status, "gebt_model_add_spring_element", handle=handle)
+        return self
+
     def add_constraint(self, constraint) -> int:
-        """Append one constraint descriptor (``Fixed``/``Prescribed``/``RigidJoint``/``RevoluteJoint``).
+        """Append one constraint descriptor (``Fixed``/``Prescribed``/``RigidJoint``/
+        ``RevoluteJoint``/``RotationControl``).
 
         Returns the model-level constraint id (0-based, in add order).  Node ids are checked
         against the full model numbering by :meth:`finalize`, not here.
         """
         if not isinstance(constraint, _ConstraintBase):
             raise TypeError(
-                "constraint must be gebt.Fixed, gebt.Prescribed, gebt.RigidJoint or "
-                f"gebt.RevoluteJoint, got {type(constraint).__name__}"
+                "constraint must be gebt.Fixed, gebt.Prescribed, gebt.RigidJoint, "
+                f"gebt.RevoluteJoint or gebt.RotationControl, got {type(constraint).__name__}"
             )
         handle = self._require_handle()
         descriptor = constraint.to_c()
@@ -690,7 +890,8 @@ class Model:
         if not out.value:
             raise _capi.GebtError("gebt_model_clone returned no handle")
         return Model._wrap(
-            out, self._params, self._finalized, self._body_node_counts, self._constraints
+            out, self._params, self._finalized, self._body_node_counts, self._constraints,
+            self._standalone_nodes,
         )
 
 
@@ -961,6 +1162,40 @@ class System:
             )
         return pose.copy()
 
+    # -- rotation control -------------------------------------------------------------------
+    def set_constraint_control(self, constraint_id: int, value: float) -> None:
+        """Command the relative rotation angle of one ``gebt.RotationControl`` constraint.
+
+        ``constraint_id`` is the **model-level** id returned by
+        ``Model.add_constraint(gebt.RotationControl(...))`` (constraints are numbered in add
+        order).  The value is the commanded relative rotation about the constraint's ``axis`` in
+        **radians** and is an EXTERNAL input to the solver, not part of its state: it is read on
+        the next step and ``save``/``restore`` does **not** roll it back (the last value written
+        stays in force).  The descriptor's ``control`` field only supplies the initial value.
+
+        Parameters
+        ----------
+        constraint_id : int
+            Model constraint id of a ``RotationControl`` constraint.  An id that does not exist,
+            or one naming another kind, raises :class:`gebt.GebtRangeError` (an
+            ``IndexError``/``ValueError``), as the C layer reports ``GEBT_OUT_OF_RANGE``.
+        value : float
+            Commanded relative rotation about the constraint's ``axis``, radians.
+        """
+        handle = self._require_handle()
+        identifier = _index(constraint_id, "constraint")
+        angle = float(value)
+        kind = self._constraint_kinds.get(identifier)
+        if kind is not None and kind != "RotationControl":
+            raise _capi.GebtRangeError(
+                f"constraint {identifier} is a {kind} constraint; only a RotationControl "
+                "constraint takes a control angle"
+            )
+        status = _capi._lib().gebt_system_set_constraint_control(handle, identifier, angle)
+        _capi.check_status(
+            status, "gebt_system_set_constraint_control", handle=handle, system=True
+        )
+
     # -- state ------------------------------------------------------------------------------
     def read_node_states(self, out=None) -> np.ndarray:
         """Copy the node states into ``out`` (or a new ``(num_nodes,)`` structured array).
@@ -1145,6 +1380,9 @@ class Simulation:
 
     def prescribed_pose(self, constraint_id: int) -> np.ndarray:
         return self.system.prescribed_pose(constraint_id)
+
+    def set_constraint_control(self, constraint_id: int, value: float) -> None:
+        self.system.set_constraint_control(constraint_id, value)
 
     def read_node_states(self, out=None) -> np.ndarray:
         return self.system.read_node_states(out=out)

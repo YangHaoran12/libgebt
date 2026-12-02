@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -45,8 +46,18 @@ struct BeamInterface::Impl {
     // constraint that is appended after it would otherwise carry no rows and no lambda columns.
     std::vector<Node> nodes;
     std::vector<BeamElement> elements;
+    std::vector<MassElement> mass_elements;
+    std::vector<SpringElement> spring_elements;
     std::vector<Constraint> constraints;
     std::array<double, 3> gravity{0., 0., 0.};
+
+    // Stable storage for RotationControl::control pointers (Constraint::control is a `double*`).
+    // std::deque is the natural container: push_back never invalidates references to the elements
+    // already in it, so every pointer handed to the core stays valid for the interface's lifetime
+    // even as more RotationControl constraints are added. The mapping constraint -> value is the
+    // pointer stored in Impl::constraints[constraint].control itself -- there is no second table
+    // that could drift out of sync with the constraint list.
+    std::deque<double> controls;
 
     //---- solver objects ------------------------------------------------------------------------
     Model model;
@@ -79,6 +90,11 @@ struct BeamInterface::Impl {
         rebuilt.gravity = gravity;
         for (const auto& node : nodes) rebuilt.AddNode(node);
         for (const auto& element : elements) rebuilt.AddBeamElement(element);
+        // Mass/spring elements carry no dofs of their own, but they do contribute residual and
+        // tangent blocks, so they must be present in every rebuild or adding a constraint later
+        // would silently drop them from the physics.
+        for (const auto& element : mass_elements) rebuilt.AddMassElement(element);
+        for (const auto& element : spring_elements) rebuilt.AddSpringElement(element);
         for (const auto& constraint : constraints) rebuilt.AddConstraint(constraint);
         model = std::move(rebuilt);
         FinalizeModel();
@@ -98,8 +114,9 @@ BeamInterface& BeamInterface::operator=(BeamInterface&&) noexcept = default;
 // InterfaceBuilder::Build  (friend access to BeamInterface::Impl / the private constructor)
 //------------------------------------------------------------------------------
 BeamInterface InterfaceBuilder::Build() const {
-    if (beams_.empty()) {
-        throw std::runtime_error("InterfaceBuilder::Build: no beam body was configured");
+    if (beams_.empty() && nodes_.empty()) {
+        throw std::runtime_error(
+            "InterfaceBuilder::Build: no beam body and no standalone node was configured");
     }
     const SolutionInput& solution = solution_.Input();
     internal::ValidateSolutionInput(solution);
@@ -107,6 +124,15 @@ BeamInterface InterfaceBuilder::Build() const {
     auto impl = std::make_unique<BeamInterface::Impl>(solution_.Parameters());
     impl->gravity = {solution.gravity[0], solution.gravity[1], solution.gravity[2]};
     impl->model.gravity = impl->gravity;
+
+    // 0) Standalone nodes FIRST. Node numbering is fixed here for the whole lifetime of the
+    //    interface: the n-th AddNode() call becomes node n (which is what AddNode returned), and
+    //    every beam node follows. Constraints and elements therefore reference final ids.
+    for (const NodeInput& input : nodes_) {
+        Node node = internal::MakeStandaloneNode(input);
+        impl->model.AddNode(node);
+        impl->nodes.push_back(node);
+    }
 
     for (std::size_t body = 0; body < beams_.size(); ++body) {
         const BeamInput& input = beams_[body].Input();
@@ -174,7 +200,48 @@ BeamInterface InterfaceBuilder::Build() const {
         impl->bodies.push_back(std::move(body_data));
     }
 
-    // 6) Freeze the dof layout / sparsity pattern, build the element views, initialise the state.
+    // 6) Point masses and springs. Every node exists now, so the ids can finally be validated
+    //    against the model. Validate the whole list before adding anything, so a bad descriptor
+    //    cannot leave a half-populated model behind.
+    const std::size_t num_nodes = impl->nodes.size();
+    for (const auto& spec : mass_elements_) {
+        if (spec.node >= num_nodes) {
+            throw std::out_of_range(
+                "InterfaceBuilder::Build: mass element node " + std::to_string(spec.node) +
+                " does not exist (" + std::to_string(num_nodes) + " nodes)");
+        }
+    }
+    for (const auto& spec : spring_elements_) {
+        if (spec.node0 >= num_nodes || spec.node1 >= num_nodes) {
+            throw std::out_of_range(
+                "InterfaceBuilder::Build: spring element node " + std::to_string(spec.node0) +
+                " -> " + std::to_string(spec.node1) + " references a node that does not exist (" +
+                std::to_string(num_nodes) + " nodes)");
+        }
+        if (spec.node0 == spec.node1) {
+            throw std::invalid_argument(
+                "InterfaceBuilder::Build: spring element connects node " +
+                std::to_string(spec.node0) + " to itself, so it has no direction");
+        }
+    }
+    for (const auto& spec : mass_elements_) {
+        MassElement element;
+        element.node = static_cast<std::uint32_t>(spec.node);
+        element.M_star = internal::ToMat6(spec.M_star);
+        impl->model.AddMassElement(element);
+        impl->mass_elements.push_back(element);
+    }
+    for (const auto& spec : spring_elements_) {
+        SpringElement element;
+        element.node0 = static_cast<std::uint32_t>(spec.node0);
+        element.node1 = static_cast<std::uint32_t>(spec.node1);
+        element.stiffness = spec.stiffness;
+        element.undeformed_length = spec.undeformed_length;
+        impl->model.AddSpringElement(element);
+        impl->spring_elements.push_back(element);
+    }
+
+    // 7) Freeze the dof layout / sparsity pattern, build the element views, initialise the state.
     impl->FinalizeModel();
     impl->state.InitFromModel(impl->model);
     impl->lambda.assign(static_cast<std::size_t>(impl->model.Layout().n_constraint_dofs), 0.);
@@ -521,6 +588,31 @@ std::size_t BeamInterface::AddConstraint(const ConstraintInput& input) {
             constraint.offset = offset;
             break;
         }
+        case ConstraintKind::RotationControl: {
+            require_node(input.node_a, "base");
+            require_node(input.node_b, "target");
+            // Deliberately no zero-axis check: Model::AddRotationControl does not reject one either,
+            // and the constraint normalises the axis when it evaluates the residual
+            // (solver/constraints.cpp:92-96). Rejecting it here would make the facade stricter than
+            // the capability it exposes, which is exactly what the revolute-vs-rotation-control
+            // difference in kynema is not.
+            constraint.type = ConstraintType::RotationControl;
+            constraint.base = static_cast<std::uint32_t>(input.node_a);
+            constraint.target = static_cast<std::uint32_t>(input.node_b);
+            constraint.axis = internal::ToVec3(input.axis);
+            constraint.offset = input.derive_offset ? reference_offset(input.node_a, input.node_b)
+                                                    : internal::ToVec3(input.offset);
+            break;
+        }
+    }
+
+    // A RotationControl reads its commanded angle through Constraint::control (a raw pointer the
+    // core dereferences on every residual evaluation). It gets a slot in Impl::controls -- a
+    // std::deque, whose push_back never invalidates the existing slots -- and the constraint keeps
+    // that slot's address. Every other constraint type leaves control == nullptr.
+    if (input.kind == ConstraintKind::RotationControl) {
+        impl_->controls.push_back(input.control);
+        constraint.control = &impl_->controls.back();
     }
 
     // Model::Finalize() is one-shot, so appending to the finalized model would leave the new rows
@@ -561,6 +653,29 @@ void BeamInterface::SetConstraintDisplacement(std::size_t constraint, const Pose
     impl_->constraints[constraint].prescribed_q = prescribed_q;
     impl_->model.SetPrescribedDisplacement(static_cast<std::uint32_t>(constraint), prescribed_u,
                                            prescribed_q);
+}
+
+void BeamInterface::SetConstraintControl(std::size_t constraint, double value) {
+    if (!impl_) throw std::runtime_error("BeamInterface::SetConstraintControl: moved-from interface");
+    if (constraint >= impl_->constraints.size()) {
+        throw std::out_of_range("BeamInterface::SetConstraintControl: no constraint with id " +
+                                std::to_string(constraint));
+    }
+    Constraint& c = impl_->constraints[constraint];
+    if (c.type != ConstraintType::RotationControl) {
+        throw std::out_of_range(
+            "BeamInterface::SetConstraintControl: constraint " + std::to_string(constraint) +
+            " is not a RotationControl constraint");
+    }
+    // The slot lives in Impl::controls (see AddConstraint), and the model holds the same address,
+    // so writing here is what the next residual evaluation reads. No solver rebuild is needed: the
+    // value is an external drive signal, not part of the model's structure.
+    if (c.control == nullptr) {
+        throw std::runtime_error(
+            "BeamInterface::SetConstraintControl: constraint " + std::to_string(constraint) +
+            " has no control storage (internal error)");
+    }
+    *c.control = value;
 }
 
 std::vector<double> BeamInterface::GetConstraintLoads(std::size_t constraint) const {

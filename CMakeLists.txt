@@ -379,6 +379,12 @@ add_executable(gebt_api_constraints tests/api_constraints.cpp)
 target_link_libraries(gebt_api_constraints PRIVATE gebt)
 add_test(NAME api_constraints COMMAND gebt_api_constraints)
 
+# v1.1 facade acceptance: initial-condition decomposition, standalone nodes, mass/spring elements
+# and RotationControl, each compared against the equivalent low-level model.
+add_executable(gebt_api_elements tests/api_elements.cpp)
+target_link_libraries(gebt_api_elements PRIVATE gebt)
+add_test(NAME api_elements COMMAND gebt_api_elements)
+
 # C ABI acceptance tests (include/gebt/gebt_c.h): the same dynamic_composite golden through the C
 # ABI, plus the error-code / handle-semantics contract.
 add_executable(gebt_capi_single_beam tests/capi_single_beam.cpp)
@@ -390,6 +396,13 @@ add_test(NAME capi_single_beam COMMAND gebt_capi_single_beam)
 add_executable(gebt_capi_contract tests/capi_contract.cpp)
 target_link_libraries(gebt_capi_contract PRIVATE gebt)
 add_test(NAME capi_contract COMMAND gebt_capi_contract)
+
+# C ABI v1.1 additions: standalone nodes, mass/spring elements, RotationControl and the
+# initial-condition flag, each compared step by step against the same model built through the C++
+# facade in the test.
+add_executable(gebt_capi_elements tests/capi_elements.cpp)
+target_link_libraries(gebt_capi_elements PRIVATE gebt)
+add_test(NAME capi_elements COMMAND gebt_capi_elements)
 
 # The C header must compile as plain C11 (it is the only C-facing header in the project, and the
 # project itself is C++-only, so this test is what keeps it honest).

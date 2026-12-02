@@ -1,4 +1,11 @@
-// C ABI v1: the thin, exception-free shell over the C++ facade in the <gebt/api> headers.
+// C ABI v1.1: the thin, exception-free shell over the C++ facade in the <gebt/api> headers.
+//
+// v1.1 adds the facade capabilities that landed after v1.0: standalone nodes (model_add_node,
+// which consumes the previously unused gebt_node_input), point masses and springs
+// (add_mass_element / add_spring_element), the RotationControl constraint kind (4, with its
+// initial `control` field and the run-time setter gebt_system_set_constraint_control) and the
+// initial-condition flag gebt_beam_input.root_velocity_sets_acceleration. Nothing that existed in
+// v1.0 changed meaning; only tail fields/structs/functions were appended.
 //
 // DECISIONS IMPLEMENTED HERE (docs/abi_overview.md is the authority):
 //   * Two levels of handle. `gebt_model` owns the *definitions* (InterfaceBuilder input, i.e. the
@@ -18,7 +25,8 @@
 //   * Model-level constraint ids are the indices into the model's own ConstraintInput list. The
 //     facade's BeamInterface::AddConstraint returns a *different* id (its list already contains
 //     the prescribed-root constraints built by InterfaceBuilder::Build), so each system keeps the
-//     mapping and gebt_system_set_prescribed() translates through it.
+//     mapping and gebt_system_set_prescribed() / gebt_system_set_constraint_control() translate
+//     through it.
 //
 // DEVIATIONS / FACADE GAPS (reported, not patched -- include/gebt/api and the core are off limits):
 //   * gebt_step_result.linear_solve_failed is always 0: api::StepDiagnostics (interface.hpp:81-98)
@@ -61,14 +69,18 @@ static_assert(sizeof(gebt_node_input) == 216, "gebt_node_input layout");
 static_assert(sizeof(gebt_node_data) == 264, "gebt_node_data layout");
 static_assert(sizeof(gebt_node_loads) == 48, "gebt_node_loads layout");
 static_assert(sizeof(gebt_section) == 600, "gebt_section layout");
-static_assert(sizeof(gebt_constraint) == 152, "gebt_constraint layout");
+static_assert(sizeof(gebt_constraint) == 160, "gebt_constraint layout");
+static_assert(sizeof(gebt_mass_element) == 312, "gebt_mass_element layout");
+static_assert(sizeof(gebt_spring_element) == 48, "gebt_spring_element layout");
 static_assert(sizeof(gebt_params) == 96, "gebt_params layout");
-static_assert(sizeof(gebt_beam_input) == 352, "gebt_beam_input layout");
+static_assert(sizeof(gebt_beam_input) == 360, "gebt_beam_input layout");
 static_assert(sizeof(gebt_step_result) == 80, "gebt_step_result layout");
 static_assert(alignof(gebt_header) == 8, "gebt_header alignment");
 static_assert(alignof(gebt_vec3) == 8, "gebt_vec3 alignment");
 static_assert(alignof(gebt_node_data) == 8, "gebt_node_data alignment");
 static_assert(alignof(gebt_constraint) == 8, "gebt_constraint alignment");
+static_assert(alignof(gebt_mass_element) == 8, "gebt_mass_element alignment");
+static_assert(alignof(gebt_spring_element) == 8, "gebt_spring_element alignment");
 static_assert(offsetof(gebt_header, abi_version) == 8, "gebt_header.abi_version offset");
 static_assert(offsetof(gebt_node_input, u0) == 56, "gebt_node_input.u0 offset");
 static_assert(offsetof(gebt_node_input, v0) == 112, "gebt_node_input.v0 offset");
@@ -90,6 +102,8 @@ static_assert(offsetof(gebt_beam_input, ref_s) == 312, "gebt_beam_input.ref_s of
 static_assert(offsetof(gebt_beam_input, n_ref) == 328, "gebt_beam_input.n_ref offset");
 static_assert(offsetof(gebt_beam_input, sections) == 336, "gebt_beam_input.sections offset");
 static_assert(offsetof(gebt_beam_input, n_sections) == 344, "gebt_beam_input.n_sections offset");
+static_assert(offsetof(gebt_beam_input, root_velocity_sets_acceleration) == 352,
+              "gebt_beam_input.root_velocity_sets_acceleration offset");
 static_assert(offsetof(gebt_params, dynamic) == 16, "gebt_params.dynamic offset");
 static_assert(offsetof(gebt_params, max_iter) == 56, "gebt_params.max_iter offset");
 static_assert(offsetof(gebt_params, gravity) == 72, "gebt_params.gravity offset");
@@ -101,10 +115,20 @@ static_assert(offsetof(gebt_constraint, kind) == 16, "gebt_constraint.kind offse
 static_assert(offsetof(gebt_constraint, node_a) == 32, "gebt_constraint.node_a offset");
 static_assert(offsetof(gebt_constraint, offset) == 48, "gebt_constraint.offset offset");
 static_assert(offsetof(gebt_constraint, prescribed_q) == 120, "gebt_constraint.prescribed_q offset");
+static_assert(offsetof(gebt_constraint, control) == 152, "gebt_constraint.control offset");
+static_assert(offsetof(gebt_mass_element, node) == 16, "gebt_mass_element.node offset");
+static_assert(offsetof(gebt_mass_element, M_star) == 24, "gebt_mass_element.M_star offset");
+static_assert(offsetof(gebt_spring_element, node0) == 16, "gebt_spring_element.node0 offset");
+static_assert(offsetof(gebt_spring_element, node1) == 24, "gebt_spring_element.node1 offset");
+static_assert(offsetof(gebt_spring_element, stiffness) == 32, "gebt_spring_element.stiffness offset");
+static_assert(offsetof(gebt_spring_element, undeformed_length) == 40,
+              "gebt_spring_element.undeformed_length offset");
 static_assert(std::is_trivially_copyable_v<gebt_node_data>, "output node records are memcpy'd");
 static_assert(std::is_standard_layout_v<gebt_node_data>, "output node records are a C layout");
 static_assert(std::is_standard_layout_v<gebt_beam_input>, "beam descriptors are a C layout");
 static_assert(std::is_standard_layout_v<gebt_constraint>, "constraint descriptors are a C layout");
+static_assert(std::is_standard_layout_v<gebt_mass_element>, "mass element descriptors are a C layout");
+static_assert(std::is_standard_layout_v<gebt_spring_element>, "spring element descriptors are a C layout");
 
 namespace {
 
@@ -239,12 +263,18 @@ Matrix6 ToMatrix6(const gebt_matrix6& value) noexcept {
 // ---------------------------------------------------------------------------------------------
 void RequireHeader(const gebt_header& header, std::size_t required_size, const char* what) {
     if (header.abi_version != GEBT_ABI_VERSION) {
-        throw std::invalid_argument(std::string{what} +
-                                    ": abi_version is not GEBT_ABI_VERSION (0x00010000)");
+        char text[192];
+        std::snprintf(text, sizeof text,
+                      "%s: abi_version is not GEBT_ABI_VERSION (0x%08zx)", what,
+                      static_cast<std::size_t>(GEBT_ABI_VERSION));
+        throw std::invalid_argument(text);
     }
     if (header.struct_size < required_size) {
-        throw std::invalid_argument(std::string{what} +
-                                    ": struct_size is smaller than the version-1 layout");
+        char text[192];
+        std::snprintf(text, sizeof text,
+                      "%s: struct_size is smaller than the version-1.1 layout (%zu < %zu)", what,
+                      header.struct_size, required_size);
+        throw std::invalid_argument(text);
     }
 }
 
@@ -345,7 +375,10 @@ void ApplyBeamInput(gebt::api::BeamBuilder& beam, const gebt_beam_input& desc) {
             break;
     }
     beam.SetRootPosition(ToPose(desc.root_position));
-    beam.SetRootVelocity(ToVector6(desc.root_velocity.v));
+    // v1.1: the flag splits the initial-acceleration field; nonzero keeps the v1.0 rigid-body field
+    // (centripetal term included), 0 means "the velocity was all the caller gave".
+    beam.SetRootVelocity(ToVector6(desc.root_velocity.v),
+                         desc.root_velocity_sets_acceleration != 0u);
     beam.SetRootAcceleration(ToVector6(desc.root_acceleration.v));
 
     for (std::size_t i = 0; i < n_ref; ++i) {
@@ -360,10 +393,20 @@ void ApplyBeamInput(gebt::api::BeamBuilder& beam, const gebt_beam_input& desc) {
 }
 
 ConstraintInput ToConstraintInput(const gebt_constraint& desc) {
-    if (desc.kind > 3u) {
+    if (desc.kind > 4u) {
         throw std::invalid_argument(
-            "gebt_constraint: kind must be 0 (Fixed), 1 (Prescribed), 2 (RigidJoint) or "
-            "3 (RevoluteJoint)");
+            "gebt_constraint: kind must be 0 (Fixed), 1 (Prescribed), 2 (RigidJoint), "
+            "3 (RevoluteJoint) or 4 (RotationControl)");
+    }
+    // v1.1: kind 4 goes through the facade factory, which supplies the fields a RotationControl
+    // reads (kind/node_a/node_b/axis/control) and leaves derive_offset at its default true. The C
+    // descriptor's own offset policy is re-applied next, exactly as for the joint kinds.
+    if (desc.kind == 4u) {
+        ConstraintInput constraint = ConstraintInput::RotationControl(
+            desc.node_a, desc.node_b, ToVector3(desc.axis), desc.control);
+        constraint.derive_offset = desc.derive_offset != 0u;
+        constraint.offset = ToVector3(desc.offset);
+        return constraint;
     }
     ConstraintInput constraint;
     constraint.kind = static_cast<gebt::api::ConstraintKind>(desc.kind);
@@ -537,6 +580,80 @@ extern "C" gebt_status gebt_model_add_beam(gebt_model* model, const gebt_beam_in
         const std::size_t index = model->builder.BeamCount();
         model->builder.Beam(index) = std::move(beam);  // append (body index == BeamCount())
         *body = index;
+    });
+}
+
+extern "C" gebt_status gebt_model_add_node(gebt_model* model, const gebt_node_input* desc,
+                                           size_t* id) {
+    if (const auto status = CheckModel(model, "gebt_model_add_node"); status != GEBT_OK) {
+        return status;
+    }
+    if (id == nullptr) {
+        return StoreError(model->err, GEBT_INVALID_ARGUMENT, "gebt_model_add_node: NULL id");
+    }
+    *id = 0u;
+    if (model->frozen) {
+        return StoreError(model->err, GEBT_MODEL_FROZEN,
+                          "gebt_model_add_node: the model is frozen by gebt_model_finalize");
+    }
+    if (desc == nullptr) {
+        return StoreError(model->err, GEBT_INVALID_ARGUMENT, "gebt_model_add_node: NULL desc");
+    }
+    return Guard(model->err, [&] {
+        // gebt_node_input is a frozen bulk record with no version header. `s` is a beam-node field:
+        // a standalone node has no parametric location, so it is ignored. The facade stores the
+        // motion verbatim (no rigid-body decomposition, unlike a beam root).
+        gebt::api::NodeInput node;
+        node.x0 = ToPose(desc->x0);
+        node.u0 = ToPose(desc->u0);
+        node.v0 = ToVector6(desc->v0);
+        node.vd0 = ToVector6(desc->vd0);
+        *id = model->builder.AddNode(node);
+    });
+}
+
+extern "C" gebt_status gebt_model_add_mass_element(gebt_model* model,
+                                                   const gebt_mass_element* desc) {
+    if (const auto status = CheckModel(model, "gebt_model_add_mass_element"); status != GEBT_OK) {
+        return status;
+    }
+    if (model->frozen) {
+        return StoreError(model->err, GEBT_MODEL_FROZEN,
+                          "gebt_model_add_mass_element: the model is frozen by "
+                          "gebt_model_finalize");
+    }
+    if (desc == nullptr) {
+        return StoreError(model->err, GEBT_INVALID_ARGUMENT,
+                          "gebt_model_add_mass_element: NULL desc");
+    }
+    return Guard(model->err, [&] {
+        RequireHeader(desc->h, sizeof(gebt_mass_element), "gebt_mass_element");
+        // The facade validates the node id only at Build(), i.e. in gebt_model_finalize(), because
+        // beam nodes are numbered by that pass; an out-of-range id therefore surfaces there as
+        // GEBT_OUT_OF_RANGE (see the header).
+        model->builder.AddMassElement(desc->node, ToMatrix6(desc->M_star));
+    });
+}
+
+extern "C" gebt_status gebt_model_add_spring_element(gebt_model* model,
+                                                     const gebt_spring_element* desc) {
+    if (const auto status = CheckModel(model, "gebt_model_add_spring_element");
+        status != GEBT_OK) {
+        return status;
+    }
+    if (model->frozen) {
+        return StoreError(model->err, GEBT_MODEL_FROZEN,
+                          "gebt_model_add_spring_element: the model is frozen by "
+                          "gebt_model_finalize");
+    }
+    if (desc == nullptr) {
+        return StoreError(model->err, GEBT_INVALID_ARGUMENT,
+                          "gebt_model_add_spring_element: NULL desc");
+    }
+    return Guard(model->err, [&] {
+        RequireHeader(desc->h, sizeof(gebt_spring_element), "gebt_spring_element");
+        model->builder.AddSpringElement(desc->node0, desc->node1, desc->stiffness,
+                                        desc->undeformed_length);
     });
 }
 
@@ -814,6 +931,24 @@ extern "C" gebt_status gebt_system_set_prescribed(gebt_system* system, size_t co
     const Pose value = ToPose(*u);
     return Guard(system->err, [&] {
         system->beam.SetConstraintDisplacement(system->constraint_ids[constraint], value);
+    });
+}
+
+extern "C" gebt_status gebt_system_set_constraint_control(gebt_system* system, size_t constraint,
+                                                          double value) {
+    if (const auto status = CheckSystem(system, "gebt_system_set_constraint_control");
+        status != GEBT_OK) {
+        return status;
+    }
+    // Model-level id -> facade id; the index check comes first so an unknown id is -2 without the
+    // exception machinery. A valid id whose constraint is not a RotationControl also ends up as -2
+    // (BeamInterface::SetConstraintControl throws out_of_range -> Guard).
+    if (constraint >= system->constraint_ids.size()) {
+        return StoreError(system->err, GEBT_OUT_OF_RANGE,
+                          "gebt_system_set_constraint_control: no model constraint with that id");
+    }
+    return Guard(system->err, [&] {
+        system->beam.SetConstraintControl(system->constraint_ids[constraint], value);
     });
 }
 

@@ -10,13 +10,16 @@ reproduce every assertion the C++ test makes -- not just the final state of the 
 
 Construction notes (what the C ABI can and cannot express)
 -----------------------------------------------------------
-* ``tests/two_beam_joint.cpp``, ``tests/bearing_chain.cpp``, ``tests/hub_multi_blade.cpp`` and
-  ``tests/revolute_joint.cpp`` build their models out of explicit ``Model::AddNode`` /
-  ``BeamElement`` calls.  ABI v1 (``include/gebt/gebt_c.h``) has no node-only body, so a
-  standalone (massless) node is created here as one beam whose mass **and** stiffness matrices
-  are zero: the two ghost nodes exist only to be constrained (fixed / jointed / prescribed) and
-  contribute no force, internal energy or inertia.  This is a construction device, not extra
-  physics; the resulting model is the same massless-joint topology the C++ test builds.
+* ABI v1.1 has standalone nodes: ``Model.add_node`` (``gebt_model_add_node``) creates a node that
+  belongs to no beam element and stores its motion verbatim, exactly like ``Model::AddNode``.  So
+  a massless joint node, a hub, or a point-mass body is the node itself, not a construction
+  device: ``xval_massless`` and every mass/spring/rotation-control case below use it.
+* The three joint cases that predate v1.1 (``bearing_chain``, ``hub_multi_blade``,
+  ``revolute_joint``) still materialise their massless nodes with the zero-mass, zero-stiffness
+  ghost beam (``_add_ghost_nodes``).  Their ``tests/state_dump.cpp`` counterparts are built the
+  same way, so the two ends are structurally identical and the parity comparison stays exact; the
+  ghost nodes contribute no force, internal energy or inertia and are dropped from the reported
+  ``CaseRun`` rows.
 * A beam's nodes always come from the reference-axis fit, so the C++ cases that hand-place their
   nodes at uniform ``s`` with a custom quadrature rule (``tests/revolute_joint.cpp``: 5 nodes at
   ``s = i/4``, ``{{-0.5, 1}, {0.5, 1}}``) cannot be reproduced discretisation-for-discretisation.
@@ -31,14 +34,26 @@ Construction notes (what the C ABI can and cannot express)
 
 Golden cases (``xval_*``)
 -------------------------
-:func:`dynamic_composite_trajectory` reproduces every step of
-``xval/golden/dynamic_composite.tsv`` -- the same case (and criterion) as ``test_golden.py``,
-here as the mirror of the ``xval_dynamic_composite`` ctest.
+Every ``xval_*`` case below reproduces the golden trajectory of its ctest counterpart step for
+step, with the criterion recorded in the golden header (``# tol: rtol=... atol=...``):
 
-:func:`rotating_beam_trajectory` and :func:`massless_trajectory` run their golden case, but the
-strict golden comparison is **not achievable through ABI v1**; the exact reason is recorded in
-:data:`GOLDEN_SKIPS` (with the measured deviation) instead of being papered over with a loosened
-tolerance.  Their ``CASES`` entries still run the case and return its final state.
+* :func:`dynamic_composite_trajectory` -- ``dynamic_composite.tsv`` (same case and criterion as
+  ``test_golden.py``);
+* :func:`rotating_beam_trajectory` -- ``rotating_beam_step_convergence.tsv``;
+* :func:`massless_trajectory` -- ``rotating_beam_massless.tsv``;
+* :func:`rotation_control_trajectory` -- ``rotating_beam_rotation_control.tsv``;
+* :func:`compound_rotation_trajectory` -- ``rotating_beam_compound_rotation.tsv``;
+* :func:`mass_force_trajectory` -- ``mass_external_force.tsv`` (velocity rows: that golden records
+  ``vx vy vz wx wy wz``, not displacement);
+* :func:`precession_trajectory` -- ``precession.tsv``;
+* :func:`spring_mass_trajectory` -- ``spring_mass.tsv`` (sampled every 10 of 1000 steps);
+* :func:`revolute_joint_trajectory` -- ``rotating_beam_revolute_joint.tsv``.
+
+The two rotating-beam cases need ``root_velocity_sets_acceleration=False``: the C++ fixture sets
+only the nodal velocities (``v = omega x r``), so every node starts with ``vd0 = 0``.  The default
+(the v1.0 behaviour) also derives the centripetal ``vd0 = omega x (omega x r)`` from the root
+velocity and shifts the trajectory by ~2.4e-7; ABI v1.1's velocity-only decomposition is what
+makes the strict golden comparison possible again.
 """
 
 from __future__ import annotations
@@ -56,13 +71,18 @@ from mirror_common import CaseRun
 __all__ = [
     "CASES",
     "SKIPPED",
-    "GOLDEN_SKIPS",
     "Golden",
     "GoldenMeasurement",
     "GOLDEN_DIR",
     "dynamic_composite_trajectory",
     "rotating_beam_trajectory",
     "massless_trajectory",
+    "rotation_control_trajectory",
+    "compound_rotation_trajectory",
+    "mass_force_trajectory",
+    "precession_trajectory",
+    "spring_mass_trajectory",
+    "revolute_joint_trajectory",
     "two_beam_joint_results",
     "bearing_chain_results",
     "hub_multi_blade_results",
@@ -106,7 +126,8 @@ ROTATING_STIFFNESS = COMPOSITE_STIFFNESS
 REVOLUTE_MASS = np.diag([1.0, 1.0, 1.0, 0.1, 0.05, 0.05])
 REVOLUTE_STIFFNESS = np.diag([1e4, 1e4, 1e4, 1e3, 1e3, 1e3])
 
-#: Mass/stiffness of the ghost beam that materialises standalone (massless) ABI-v1 nodes.
+#: Mass/stiffness of the ghost beam that materialises standalone nodes for the three joint cases
+#: that predate ABI v1.1 (``bearing_chain``, ``hub_multi_blade``, ``revolute_joint``).
 _GHOST_MASS = np.zeros((6, 6))
 _GHOST_STIFFNESS = np.zeros((6, 6))
 
@@ -116,6 +137,22 @@ _ZERO6 = np.zeros(6)
 HUB_SIZE = 2.0
 TIME_STEP = 0.01
 OMEGA = 0.1
+
+# ---------------------------------------------------------------------------------------------
+# Mass-element / spring constants (the point-mass cases, material frame like a section matrix).
+# ---------------------------------------------------------------------------------------------
+# tests/xval_mass_force.cpp:27-33 and tests/xval_spring_mass.cpp:36-40: m = 1, J = diag(1, 1, 1).
+POINT_MASS_IDENTITY = np.eye(6)
+# tests/xval_precession.cpp:33-37: m = 1, J = diag(1, 1, 0.5).
+PRECESSION_MASS = np.diag([1.0, 1.0, 1.0, 1.0, 1.0, 0.5])
+# tests/xval_spring_mass.cpp:29-33: fixed node, mass node at (2, 0, 0), k = 10, l0 = 0.
+SPRING_STIFFNESS = 10.0
+SPRING_UNDEFORMED_LENGTH = 0.0
+SPRING_MASS_X = 2.0
+#: One full oscillation period of the m = 1 / k = 10 oscillator, covered in 1000 steps.
+SPRING_PERIOD = 2.0 * np.pi * np.sqrt(1.0 / SPRING_STIFFNESS)
+SPRING_STEPS = 1000
+SPRING_DT = SPRING_PERIOD / SPRING_STEPS
 
 
 # ---------------------------------------------------------------------------------------------
@@ -155,12 +192,18 @@ def _add_beam(
     direction=(1.0, 0.0, 0.0),
     root="free",
     root_velocity=None,
+    root_velocity_sets_acceleration: bool = True,
 ) -> int:
     """Add one straight uniform beam; returns its body index.
 
     The C++ tests hand ``BeamElement`` an explicit quadrature list; a uniform two-section beam
     with ``section_refinement = quadrature_points - 1`` and the whole-beam style produces the
     same sections and the same Gauss-Legendre points at them.
+
+    ``root_velocity_sets_acceleration=False`` selects ABI v1.1's velocity-only initial state: the
+    nodal velocities still come from the rigid-body field, but the centripetal ``omega x (omega x
+    r)`` term is dropped from the initial acceleration, so a velocity with no root acceleration
+    starts every node at ``vd0 = 0`` (what the C++ fixtures that set only ``v0`` have).
     """
     origin = np.asarray(start, dtype=np.float64).reshape(3)
     tip = origin + float(length) * np.asarray(direction, dtype=np.float64).reshape(3)
@@ -175,15 +218,47 @@ def _add_beam(
         damping=_ZERO6,
         root=root,
         root_velocity=root_velocity,
+        root_velocity_sets_acceleration=root_velocity_sets_acceleration,
+    )
+
+
+def _add_rotating_beam(
+    model: gebt.Model,
+    *,
+    root_velocity=None,
+    root_velocity_sets_acceleration: bool = True,
+) -> int:
+    """The shared rotating-beam fixture (tests/rotating_beam_fixture.hpp:AddRotatingBeam).
+
+    6 GLL nodes along x over [0, 10], translated so the root sits at (2, 0, 0); 7-point
+    Gauss-Legendre whole-beam rule; two identical composite sections.
+    """
+    return _add_beam(
+        model,
+        length=10.0,
+        order=5,
+        mass=ROTATING_MASS,
+        stiffness=ROTATING_STIFFNESS,
+        quadrature_points=7,
+        start=(HUB_SIZE, 0.0, 0.0),
+        root="free",
+        root_velocity=root_velocity,
+        root_velocity_sets_acceleration=root_velocity_sets_acceleration,
     )
 
 
 def _add_ghost_nodes(model: gebt.Model) -> tuple[int, int]:
-    """Materialise two standalone nodes (ABI v1 has no node-only body).
+    """Materialise two standalone nodes as a zero-mass, zero-stiffness beam.
 
+    This is the pre-v1.1 device, kept for the three joint cases whose ``tests/state_dump.cpp``
+    counterparts are built the same way (``bearing_chain``, ``hub_multi_blade``,
+    ``revolute_joint``): identical construction on both ends keeps the parity comparison exact.
     A zero-mass, zero-stiffness beam spanning ``(0, 0, 0) -> (1, 0, 0)`` contributes no force,
     energy or inertia; callers keep both nodes fixed (or jointed with explicit zero offsets), so
     only the node ids matter.  Returns ``(first_node, second_node)``.
+
+    New code should use the v1.1 :meth:`gebt.Model.add_node` instead (see ``massless_trajectory``
+    and the mass/spring cases).
     """
     body = _add_beam(
         model,
@@ -370,79 +445,41 @@ def check_golden(rows, golden: Golden, label: str = "") -> GoldenMeasurement:
     return measurement
 
 
-#: Why the two rotating-beam golden trajectories cannot be compared strictly through ABI v1.
-GOLDEN_SKIPS = {
-    "xval_rotating_beam": (
-        "strict golden comparison is infeasible through ABI v1: add_beam(root_velocity=...) "
-        "initialises a full rigid-body state, i.e. v = omega x r AND vd0 = omega x (omega x r) "
-        "(src/api/internal.cpp PositionBodyInSpace, from kynema node.hpp:191-246). The C++ "
-        "fixture tests/rotating_beam_fixture.hpp:64-70 sets v0 only, so the golden starts with "
-        "vd0 = 0. ABI v1 cannot set a velocity without that acceleration, and it shifts the first "
-        "step by ~2.4e-7 (ux5), four orders above the golden's atol=1e-12. Re-running the C++ "
-        "fixture with vd0 = omega x (omega x r) reproduces the Python trajectory exactly, so the "
-        "difference is that ABI convention, not the binding. The case itself (10 converged steps, "
-        "prescribed pose tracked exactly) is still exercised below."
-    ),
-    "xval_massless": (
-        "same limitation as xval_rotating_beam: the beam gets root_velocity=0.1 rad/s about z, "
-        "and ABI v1's rigid-body initialisation also sets the centripetal vd0 the C++ fixture "
-        "(tests/rotating_beam_fixture.hpp) leaves at zero; the beam-node trajectory therefore "
-        "differs from the golden by ~2.4e-7 against atol=1e-12. The massless hub itself is "
-        "reproduced exactly (zero-mass ghost beam + RigidJoint + Prescribed, pose tracked to "
-        "machine precision), only the strict trajectory criterion is skipped."
-    ),
-}
-
-#: ctest cases that cannot be expressed through ABI v1 at all, with the concrete reason.
+#: ctest cases that still cannot be expressed through ABI v1.1, with the concrete reason.
+#: ABI v1.1 closed the v1 gaps that used to be listed here: standalone nodes (``Model.add_node``),
+#: point masses (``Model.add_mass_element``), springs (``Model.add_spring_element``),
+#: ``RotationControl`` / ``System.set_constraint_control`` and the velocity-only root initial state
+#: (``add_beam(root_velocity_sets_acceleration=False)``).  The entries below name the capability
+#: that is genuinely absent, not a v1 limitation.
 SKIPPED = {
-    "xval_rotation_control": (
-        "needs Model::AddRotationControl (tests/xval_rotation_control.cpp:39-46) to pin the pitch "
-        "about x; ABI v1 exposes no RotationControl constraint."
-    ),
-    "xval_compound_rotation": (
-        "needs a RotationControl composed with a prescribed azimuth rotation "
-        "(tests/xval_compound_rotation.cpp); ABI v1 has no RotationControl constraint."
-    ),
     "xval_generator_torque": (
-        "needs a revolute joint carrying an applied generator torque and three extra massless "
-        "chain nodes (tests/xval_generator_torque.cpp:14-16,34-49); ABI v1 has neither a joint "
-        "torque input nor node-only bodies."
-    ),
-    "xval_revolute_joint": (
-        "needs two extra massless hub/ground nodes and a zero-axis revolute joint exercising the "
-        "normalised-offset fallback (tests/xval_revolute_joint.cpp:34-53); node-only bodies do "
-        "not exist in ABI v1, and the 0.1 rad/s initial spin hits the same vd0 convention gap as "
-        "xval_rotating_beam."
+        "the golden applies a generator torque through the revolute joint's torque pointer "
+        "(tests/xval_generator_torque.cpp:14-16,34-49); ABI v1.1 has revolute joints but no joint "
+        "torque input, so the load cannot be applied.  (The three extra massless chain nodes it "
+        "also needs are no longer an obstacle: standalone nodes exist since v1.1.)"
     ),
     "xval_heavy_top": (
-        "needs a MassElement (rigid body m=15, J=diag(...)) under gravity and a 3-row spherical "
-        "joint (tests/xval_heavy_top.cpp); ABI v1 has no mass element and no spherical joint."
+        "the model needs a 3-row spherical joint (tests/xval_heavy_top.cpp, "
+        "tests/heavy_top_case.hpp); ABI v1.1 has fixed/prescribed/rigid/revolute/rotation-control "
+        "constraints only -- a spherical joint is a distinct constraint kind with its own "
+        "normalised-offset residual, and composing three revolutes is a different model.  (The "
+        "MassElement the case also needs is available since v1.1.)"
     ),
     "xval_heavy_top_regression": (
-        "same MassElement + spherical-joint model as xval_heavy_top (tests/heavy_top_case.hpp)."
-    ),
-    "xval_mass_force": (
-        "needs a free MassElement driven by nodal force/torque (tests/xval_mass_force.cpp); ABI "
-        "v1 has no mass element."
-    ),
-    "xval_precession": (
-        "needs a free rigid body (MassElement with inertia) (tests/xval_precession.cpp); ABI v1 "
-        "has no mass element."
-    ),
-    "xval_spring_mass": (
-        "needs a SpringElement between a fixed node and a MassElement "
-        "(tests/xval_spring_mass.cpp); ABI v1 has neither."
+        "same spherical-joint model as xval_heavy_top (tests/heavy_top_case.hpp): the 3-row joint "
+        "is not one of the five ABI v1.1 constraint kinds."
     ),
     "xval_beam_damping": (
-        "its initial velocity is the first eigenvector of K v = lambda M v, exported with "
-        "ExtractSystemMatrices() (tests/xval_beam_damping.cpp:1-30); ABI v1 has no system-matrix "
-        "export, so the golden's starting state cannot be reproduced."
+        "the golden's initial velocity is the first eigenvector of K v = lambda M v, obtained from "
+        "ExtractSystemMatrices() (tests/xval_beam_damping.cpp:1-30).  ABI v1.1 can set an "
+        "arbitrary initial velocity per beam root and per standalone node, but it exposes no "
+        "system-matrix export, so that eigenvector cannot be recomputed through the binding."
     ),
     "xval_iea15mw": (
-        "the 11-node geometry carries a reference twist and per-node explicit positions "
-        "(xval/data/iea15mw_beam.tsv, tests/xval_iea15mw.cpp:33-90); ABI v1 derives nodes from a "
-        "plain reference axis and has no twist arrays, so the model cannot be rebuilt exactly "
-        "(and 1000 steps are out of scope for this mirror)."
+        "the 11-node geometry carries a reference-twist array and per-node explicit positions "
+        "(xval/data/iea15mw_beam.tsv, tests/xval_iea15mw.cpp:33-90); ABI v1.1 still derives nodes "
+        "from a plain reference axis with no twist distribution, so the model cannot be rebuilt "
+        "exactly (and 1000 steps are out of scope for this mirror)."
     ),
 }
 
@@ -534,22 +571,18 @@ def rotating_beam_trajectory() -> tuple[list, CaseRun]:
 
     Steps are advanced with ``System.set_prescribed`` on the model-level ``Prescribed``
     constraint at the beam root, exactly like ``model.SetPrescribedDisplacement`` in the C++ test.
+    ``root_velocity_sets_acceleration=False`` reproduces the fixture's initial state (nodal
+    velocities only, ``vd0 = 0``) -- the golden's first step depends on it.
     """
     golden = load_golden("rotating_beam_step_convergence")
     steps = len(golden.steps)
     model = _new_model(
         dynamic=True, dt=TIME_STEP, rho_inf=0.9, max_iter=5, atol=1e-5, rtol=1e-3
     )
-    body = _add_beam(
+    body = _add_rotating_beam(
         model,
-        length=10.0,
-        order=5,
-        mass=ROTATING_MASS,
-        stiffness=ROTATING_STIFFNESS,
-        quadrature_points=7,  # 7-point GL, as in tests/rotating_beam_fixture.hpp:48-56
-        start=(HUB_SIZE, 0.0, 0.0),
-        root="free",
         root_velocity=[0.0, 0.0, 0.0, 0.0, 0.0, OMEGA],  # v = omega x r about the origin
+        root_velocity_sets_acceleration=False,
     )
     prescribed = model.add_constraint(
         gebt.Prescribed(model.root_node(body), u=(0.0, 0.0, 0.0), q=(1.0, 0.0, 0.0, 0.0))
@@ -574,36 +607,28 @@ def rotating_beam_trajectory() -> tuple[list, CaseRun]:
 def massless_trajectory() -> tuple[list, CaseRun]:
     """Run the ``xval_massless`` case; return ``(per-step (7,7) states, CaseRun)``.
 
-    Node order matches the golden: the six beam nodes, then the massless hub node.  ABI v1 has
-    no node-only body, so the hub (and one dummy node, fixed) come from a zero-mass ghost beam;
-    both see no force, and the hub is driven only by its ``Prescribed`` constraint.
+    Node order matches the golden's column layout: the six beam nodes, then the hub.  The hub is
+    a v1.1 standalone node (``Model.add_node``): it carries no beam, so only its ``RigidJoint``
+    to the beam root and its ``Prescribed`` rotation act on it.
     """
     golden = load_golden("rotating_beam_massless")
     steps = len(golden.steps)
     model = _new_model(
         dynamic=True, dt=TIME_STEP, rho_inf=0.9, max_iter=5, atol=1e-5, rtol=1e-3
     )
-    beam = _add_beam(
+    beam = _add_rotating_beam(
         model,
-        length=10.0,
-        order=5,
-        mass=ROTATING_MASS,
-        stiffness=ROTATING_STIFFNESS,
-        quadrature_points=7,
-        start=(HUB_SIZE, 0.0, 0.0),
-        root="free",
         root_velocity=[0.0, 0.0, 0.0, 0.0, 0.0, OMEGA],
+        root_velocity_sets_acceleration=False,
     )
-    hub, dummy = _add_ghost_nodes(model)
+    hub = model.add_node()
     # tests/xval_massless.cpp:40-41: a rigid joint from the hub to the beam root (reference
     # offset = (2,0,0), derived from the node positions exactly as the C++ overload does), then
-    # the hub's prescribed rotation.  The dummy ghost node must be pinned so the zero-mass beam
-    # introduces no free (singular) dof.
+    # the hub's prescribed rotation.
     model.add_constraint(gebt.RigidJoint(hub, model.root_node(beam)))
     prescribed = model.add_constraint(
         gebt.Prescribed(hub, u=(0.0, 0.0, 0.0), q=(1.0, 0.0, 0.0, 0.0))
     )
-    model.add_constraint(gebt.Fixed(dummy))
     node_order = model.body_nodes(beam) + [hub]
     states = []
     with _finalized_system(model) as system:
@@ -617,6 +642,223 @@ def massless_trajectory() -> tuple[list, CaseRun]:
             states.append(_displacements(system)[node_order])
     return states, CaseRun(
         name="xval_massless", steps=steps, dt=TIME_STEP, states=states[-1]
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_rotation_control (tests/xval_rotation_control.cpp): hub fixed at the origin, a
+# RotationControl pins the pitch about x to t*pi/2, 10 dynamic steps of dt = 0.01 s,
+# rho_inf = 0.9, max 5 iterations.  Golden has 7 node blocks (6 beam nodes, then the hub).
+# ---------------------------------------------------------------------------------------------
+ROTATION_CONTROL_STEPS = 10
+COMPOUND_ROTATION_STEPS = 100
+
+
+def _pitch_command(step_index: int) -> float:
+    """The commanded pitch at 1-based ``step_index`` (tests/xval_rotation_control.cpp:65)."""
+    return TIME_STEP * step_index * np.pi / 2.0
+
+
+def rotation_control_trajectory() -> tuple[list, CaseRun]:
+    """Run the ``xval_rotation_control`` case; return ``(per-step (7,7) states, CaseRun)``.
+
+    The hub is a standalone node clamped by ``Fixed``; the ``RotationControl`` from the hub to the
+    beam root is driven every step with ``System.set_constraint_control``.
+    """
+    golden = load_golden("rotating_beam_rotation_control")
+    steps = len(golden.steps)
+    assert steps == ROTATION_CONTROL_STEPS
+    model = _new_model(dynamic=True, dt=TIME_STEP, rho_inf=0.9, max_iter=5)
+    beam = _add_rotating_beam(model)
+    hub = model.add_node()
+    control = model.add_constraint(
+        gebt.RotationControl(hub, model.root_node(beam), axis=(1.0, 0.0, 0.0))
+    )
+    model.add_constraint(gebt.Fixed(hub))
+    node_order = model.body_nodes(beam) + [hub]
+    states = []
+    with _finalized_system(model) as system:
+        for step_index in range(1, steps + 1):
+            system.set_constraint_control(control, _pitch_command(step_index))
+            system.step(strict=True)
+            states.append(_displacements(system)[node_order])
+    return states, CaseRun(
+        name="xval_rotation_control", steps=steps, dt=TIME_STEP, states=states[-1]
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_compound_rotation (tests/xval_compound_rotation.cpp): hub prescribed to rotate about z
+# (azimuth = 0.5*t*pi/2) while a RotationControl prescribes the pitch about x, so the commanded
+# rotation and the base rotation do not commute.  100 dynamic steps, dt = 0.01 s, rho_inf = 0.9.
+# ---------------------------------------------------------------------------------------------
+def compound_rotation_trajectory() -> tuple[list, CaseRun]:
+    """Run the ``xval_compound_rotation`` case; return ``(per-step (7,7) states, CaseRun)``."""
+    golden = load_golden("rotating_beam_compound_rotation")
+    steps = len(golden.steps)
+    assert steps == COMPOUND_ROTATION_STEPS
+    model = _new_model(dynamic=True, dt=TIME_STEP, rho_inf=0.9, max_iter=5)
+    beam = _add_rotating_beam(model)
+    hub = model.add_node()
+    control = model.add_constraint(
+        gebt.RotationControl(hub, model.root_node(beam), axis=(1.0, 0.0, 0.0))
+    )
+    prescribed = model.add_constraint(
+        gebt.Prescribed(hub, u=(0.0, 0.0, 0.0), q=(1.0, 0.0, 0.0, 0.0))
+    )
+    node_order = model.body_nodes(beam) + [hub]
+    states = []
+    with _finalized_system(model) as system:
+        for step_index in range(1, steps + 1):
+            pitch = _pitch_command(step_index)
+            azimuth = 0.5 * pitch
+            system.set_constraint_control(control, pitch)
+            quaternion = np.array(
+                [np.cos(0.5 * azimuth), 0.0, 0.0, np.sin(0.5 * azimuth)], dtype=np.float64
+            )
+            system.set_prescribed(prescribed, u=(0.0, 0.0, 0.0), q=quaternion)
+            system.step(strict=True)
+            states.append(_displacements(system)[node_order])
+    return states, CaseRun(
+        name="xval_compound_rotation", steps=steps, dt=TIME_STEP, states=states[-1]
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_mass_force (tests/xval_mass_force.cpp): one free point mass (m = 1, J = I), no gravity and
+# no constraints, constant nodal force fx = 5 and torque wy = 3, dt = 0.001 s, rho_inf = 0,
+# 1000 steps.  The golden records the node's VELOCITY (vx vy vz wx wy wz), so the per-step rows
+# are velocities; the CaseRun keeps the final displacement state like every other case.
+# ---------------------------------------------------------------------------------------------
+MASS_FORCE_STEPS = 1000
+MASS_FORCE_DT = 1e-3
+MASS_FORCE_LOAD = (5.0, 0.0, 0.0, 0.0, 3.0, 0.0)
+
+
+def mass_force_trajectory() -> tuple[list, CaseRun]:
+    """Run the ``xval_mass_force`` case; return ``(per-step (6,) velocities, CaseRun)``."""
+    golden = load_golden("mass_external_force")
+    steps = len(golden.steps)
+    assert steps == MASS_FORCE_STEPS
+    model = _new_model(dynamic=True, dt=MASS_FORCE_DT, rho_inf=0.0, max_iter=5)
+    node = model.add_node()
+    model.add_mass_element(node, POINT_MASS_IDENTITY)
+    rows = []
+    final = None
+    with _finalized_system(model) as system:
+        system.set_node_load(node, MASS_FORCE_LOAD)
+        for _ in range(steps):
+            system.step(strict=True)
+            states = system.node_states()
+            rows.append(np.ascontiguousarray(states["velocity"][node], dtype=np.float64).copy())
+            final = _displacements(system)
+    return rows, CaseRun(
+        name="xval_mass_force", steps=steps, dt=MASS_FORCE_DT, states=final
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_precession (tests/xval_precession.cpp): one free rigid body (m = 1, J = diag(1,1,0.5)),
+# initial angular velocity (0.5, 0.5, 1.0), no gravity and no constraints, dt = 0.01 s,
+# rho_inf = 1 (no numerical damping), 500 steps.
+# ---------------------------------------------------------------------------------------------
+PRECESSION_STEPS = 500
+PRECESSION_DT = 0.01
+PRECESSION_V0 = (0.0, 0.0, 0.0, 0.5, 0.5, 1.0)
+
+
+def precession_trajectory() -> tuple[list, CaseRun]:
+    """Run the ``xval_precession`` case; return ``(per-step (7,) states, CaseRun)``."""
+    golden = load_golden("precession")
+    steps = len(golden.steps)
+    assert steps == PRECESSION_STEPS
+    model = _new_model(dynamic=True, dt=PRECESSION_DT, rho_inf=1.0, max_iter=6)
+    node = model.add_node(v0=PRECESSION_V0)
+    model.add_mass_element(node, PRECESSION_MASS)
+    rows = []
+    final = None
+    with _finalized_system(model) as system:
+        for _ in range(steps):
+            system.step(strict=True)
+            final = _displacements(system)
+            rows.append(final[node].copy())
+    return rows, CaseRun(name="xval_precession", steps=steps, dt=PRECESSION_DT, states=final)
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_spring_mass (tests/xval_spring_mass.cpp): one fixed node at the origin, one point mass
+# (m = 1, J = I) at (2,0,0) joined by a linear spring (k = 10, l0 = 0).  One full oscillation
+# period in 1000 steps of dt = period/1000 with rho_inf = 0; the golden samples every 10 steps.
+# ---------------------------------------------------------------------------------------------
+def spring_mass_trajectory() -> tuple[list, CaseRun]:
+    """Run the ``xval_spring_mass`` case; return ``(per-step (2,7) states, CaseRun)``.
+
+    The reported rows are only the golden's sampled steps (every 10th); the run covers all 1000
+    steps, and the CaseRun carries the final state of the two nodes.
+    """
+    golden = load_golden("spring_mass")
+    # The golden's step numbers start at 10 with a declared step_gap of 10 (samples every 10
+    # steps); it covers one full period, so its last step IS the number of steps to run.
+    steps = int(golden.steps[-1])
+    assert steps == SPRING_STEPS
+    assert golden.steps == list(range(10, SPRING_STEPS + 1, 10))
+    samples = set(golden.steps)
+    model = _new_model(dynamic=True, dt=SPRING_DT, rho_inf=0.0, max_iter=6)
+    fixed = model.add_node()
+    body = model.add_node(x0=(SPRING_MASS_X, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
+    model.add_mass_element(body, POINT_MASS_IDENTITY)
+    model.add_constraint(gebt.Fixed(fixed))
+    model.add_spring_element(fixed, body, SPRING_STIFFNESS, SPRING_UNDEFORMED_LENGTH)
+    rows = []
+    final = None
+    with _finalized_system(model) as system:
+        for step_index in range(1, steps + 1):
+            system.step(strict=True)
+            if step_index not in samples:
+                continue
+            final = _displacements(system)
+            rows.append(final[[fixed, body]].reshape(-1).copy())
+    assert final is not None
+    return rows, CaseRun(name="xval_spring_mass", steps=steps, dt=SPRING_DT, states=final)
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_revolute_joint (tests/xval_revolute_joint.cpp): ground node fixed at (0, 0, -1); a
+# revolute joint with a ZERO axis from the ground to the hub at the origin (the library falls
+# back to the normalized initial offset, +z); the hub is rigidly jointed to the rotating beam
+# root; initial spin 0.1 rad/s about z; 5 steps of dt = 0.01 s, rho_inf = 0.9.
+# ---------------------------------------------------------------------------------------------
+REVOLUTE_XVAL_STEPS = 5
+
+
+def revolute_joint_trajectory() -> tuple[list, CaseRun]:
+    """Run the ``xval_revolute_joint`` case; return ``(per-step (8,7) states, CaseRun)``.
+
+    Node order matches the golden: the six beam nodes, then the hub, then the ground node.
+    """
+    golden = load_golden("rotating_beam_revolute_joint")
+    steps = len(golden.steps)
+    assert steps == REVOLUTE_XVAL_STEPS
+    model = _new_model(dynamic=True, dt=TIME_STEP, rho_inf=0.9, max_iter=5)
+    beam = _add_rotating_beam(
+        model,
+        root_velocity=[0.0, 0.0, 0.0, 0.0, 0.0, OMEGA],
+        root_velocity_sets_acceleration=False,
+    )
+    hub = model.add_node()
+    ground = model.add_node(x0=(0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0))
+    model.add_constraint(gebt.Fixed(ground))
+    # Zero axis on purpose: the normalised-offset fallback (+z) is what the golden pins down.
+    model.add_constraint(gebt.RevoluteJoint(ground, hub, axis=(0.0, 0.0, 0.0)))
+    model.add_constraint(gebt.RigidJoint(hub, model.root_node(beam)))
+    node_order = model.body_nodes(beam) + [hub, ground]
+    states = []
+    with _finalized_system(model) as system:
+        for _ in range(steps):
+            system.step(strict=True)
+            states.append(_displacements(system)[node_order])
+    return states, CaseRun(
+        name="xval_revolute_joint", steps=steps, dt=TIME_STEP, states=states[-1]
     )
 
 
@@ -695,7 +937,9 @@ def two_beam_joint_case() -> CaseRun:
 # ---------------------------------------------------------------------------------------------
 # bearing_chain (tests/bearing_chain.cpp): fixed base -> revolute joint -> hinge node -> rigid
 # joint -> beam root.  Static (singular, one free spin about x) and dynamic variants; the third
-# C++ mode uses RotationControl, which ABI v1 does not have.
+# C++ mode swaps the revolute for a RotationControl, but its only assertion is a KKT-rank check
+# that needs a system-matrix export ABI v1.1 does not expose, so the mirror keeps the two modes
+# whose assertions it can reproduce (convergence plus the printed tip deflections).
 # ---------------------------------------------------------------------------------------------
 BEARING_EXPECTED = {
     # Printed by ./build/gebt_bearing_chain (tests/bearing_chain.cpp:80-82):
@@ -787,9 +1031,10 @@ def _hub_model(count: int) -> tuple[gebt.Model, list[int], list[int]]:
     """One fixed hub node plus ``count`` blades radiating from it, one rigid joint per blade.
 
     Returns ``(model, tip_node_ids, run_order)``.  The hub (and a pinned dummy node) comes from
-    the zero-mass ghost beam, because ABI v1 has no node-only body; ``run_order`` lists the
-    physical nodes in the C++ construction order (hub first, then each blade's nodes) so a state
-    dump of tests/hub_multi_blade.cpp can be compared row for row.
+    the zero-mass ghost beam, matching ``tests/state_dump.cpp`` (the helper's docstring explains
+    why the pre-v1.1 device is kept); ``run_order`` lists the physical nodes in the C++
+    construction order (hub first, then each blade's nodes) so a state dump of
+    tests/hub_multi_blade.cpp can be compared row for row.
     """
     model = _new_model(
         dynamic=False, dt=1.0, rho_inf=1.0, atol=1e-11, rtol=1e-9, max_iter=20
@@ -937,6 +1182,12 @@ CASES = {
     "xval_dynamic_composite": lambda: dynamic_composite_trajectory()[1],
     "xval_rotating_beam": lambda: rotating_beam_trajectory()[1],
     "xval_massless": lambda: massless_trajectory()[1],
+    "xval_rotation_control": lambda: rotation_control_trajectory()[1],
+    "xval_compound_rotation": lambda: compound_rotation_trajectory()[1],
+    "xval_mass_force": lambda: mass_force_trajectory()[1],
+    "xval_precession": lambda: precession_trajectory()[1],
+    "xval_spring_mass": lambda: spring_mass_trajectory()[1],
+    "xval_revolute_joint": lambda: revolute_joint_trajectory()[1],
     "two_beam_joint": two_beam_joint_case,
     "bearing_chain": bearing_chain_case,
     "hub_multi_blade": hub_multi_blade_case,

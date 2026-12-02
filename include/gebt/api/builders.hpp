@@ -201,7 +201,15 @@ public:
 
     /// @brief Initial root velocity [vx, vy, vz, wx, wy, wz]. kynema-fmb counterpart:
     /// SetRootVelocity (beam_builder.hpp:135).
-    BeamBuilder& SetRootVelocity(const Vector6& velocity);
+    ///
+    /// @param velocity rigid-body velocity of the root point
+    /// @param sets_acceleration true (default, v1.0 behaviour) -> the root velocity also defines the
+    /// nodal initial accelerations through the full rigid-body field, i.e. the centripetal term
+    /// omega x (omega x r) is included; false -> the nodal accelerations are only
+    /// acceleration + alpha x r, so with the default (zero) root acceleration every node starts
+    /// with vd0 == 0. See RootInput::velocity_sets_acceleration for the exact formulas and why the
+    /// distinction exists (matching reference runs that set only v0).
+    BeamBuilder& SetRootVelocity(const Vector6& velocity, bool sets_acceleration = true);
 
     /// @brief Initial root acceleration. kynema-fmb counterpart: SetRootAcceleration
     /// (beam_builder.hpp:143).
@@ -331,10 +339,69 @@ public:
     /// @brief Number of beam bodies configured so far.
     [[nodiscard]] std::size_t BeamCount() const noexcept;
 
+    //---- standalone nodes (v1.1) ----------------------------------------------------------------
+
+    /**
+     * @brief Adds a standalone node: one with no beam element attached.
+     *
+     * The node may be referenced by AddConstraint, AddMassElement and AddSpringElement just like a
+     * beam node. Nothing about it is fitted or defaulted -- x0, u0, v0 and vd0 are stored as given
+     * (see NodeInput).
+     *
+     * NUMBERING: standalone nodes come FIRST. Build() creates them before any beam node, so the
+     * ids are 0 .. NodeCount()-1 in the order this method was called, and the beam nodes follow.
+     * This method can be called at any time before Build(); it returns the node's FINAL global id,
+     * which is safe to store immediately.
+     *
+     * @return the node's global id in the model Build() will create
+     */
+    std::size_t AddNode(const NodeInput& node);
+
+    /// @brief Number of standalone nodes added so far. Does not count beam nodes.
+    /// Equal to the id the next AddNode() will return. BeamCount() still counts beams only.
+    [[nodiscard]] std::size_t NodeCount() const noexcept;
+
+    //---- point masses and springs (v1.1) --------------------------------------------------------
+
+    /**
+     * @brief Adds a point mass / rigid body attached to `node`.
+     *
+     * @param node global node id (standalone or beam; validated at Build())
+     * @param M_star 6x6 mass matrix in the MATERIAL frame, row-major, same layout as
+     *        SectionInput::mass. libgebt stores it as gebt::MassElement::M_star after ToMat6, and
+     *        the solver rotates it into the inertial frame by the node's total orientation. The
+     *        mass is M_star[0][0], the first moment is read out of rows/columns 3..5 (see
+     *        model/model.hpp:36-44), and the 3x3 block 3..5 diag is the inertia.
+     *
+     * The node ids are validated at Build(): an id past the last node throws std::out_of_range.
+     * @return *this, so element declarations chain like the BeamBuilder setters.
+     */
+    InterfaceBuilder& AddMassElement(std::size_t node, const Matrix6& M_star);
+
+    /**
+     * @brief Adds an axial spring between two nodes.
+     *
+     * kynema-fmb counterpart: elements/springs/spring_element.hpp:12-20. The spring acts on the
+     * translational dofs only; its force is k * (l0 / l - 1) * (x1 - x0 + u1 - u0) with
+     * l = |x1 - x0 + u1 - u0|, so `undeformed_length` is the natural length, not a slack.
+     *
+     * Validated at Build(): a node id past the last node throws std::out_of_range, and
+     * `node0 == node1` throws std::invalid_argument (a spring from a node to itself has no
+     * direction and no length).
+     *
+     * @return *this.
+     */
+    InterfaceBuilder& AddSpringElement(std::size_t node0, std::size_t node1, double stiffness,
+                                       double undeformed_length);
+
     /**
      * @brief Builds the whole model: fits every reference line, derives every node orientation,
      * rotates every section matrix for the reference twist, numbers dofs, builds the CSR pattern,
      * builds the element views, initialises the state and sets up the solver.
+     *
+     * Build order, which fixes every global id: the standalone nodes first (in AddNode order),
+     * then the beam bodies in Beam(body) order; the mass and spring elements are attached once all
+     * nodes exist, right before Finalize().
      *
      * This is the single call that absorbs the three-call ritual every libgebt test currently
      * performs by hand:
@@ -345,14 +412,33 @@ public:
      * Add constraints afterwards, through BeamInterface::AddConstraint, because they refer to node
      * indices that only exist once the nodes have been placed.
      *
-     * @throws std::invalid_argument if any input is self-inconsistent.
-     * @throws std::runtime_error if no beam body was configured.
+     * @throws std::invalid_argument if any input is self-inconsistent (including a spring whose
+     * two ends are the same node).
+     * @throws std::out_of_range if a mass/spring element names a node that does not exist.
+     * @throws std::runtime_error if neither a beam body nor a standalone node was configured.
      */
     [[nodiscard]] BeamInterface Build() const;
 
 private:
+    /// One pending mass element: kept in POD form (Matrix6) until Build() converts it.
+    struct MassElementSpec {
+        std::size_t node{0};
+        Matrix6 M_star{};
+    };
+
+    /// One pending spring element.
+    struct SpringElementSpec {
+        std::size_t node0{0};
+        std::size_t node1{0};
+        double stiffness{0.};
+        double undeformed_length{0.};
+    };
+
     SolutionBuilder solution_{};
     std::vector<BeamBuilder> beams_{};
+    std::vector<NodeInput> nodes_{};
+    std::vector<MassElementSpec> mass_elements_{};
+    std::vector<SpringElementSpec> spring_elements_{};
 };
 
 }  // namespace gebt::api

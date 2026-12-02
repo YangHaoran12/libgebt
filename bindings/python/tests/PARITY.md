@@ -5,7 +5,7 @@ C++ public facade (`gebt::api` via `tests/state_dump.cpp`) vs the Python public 
 `bindings/python/tests/test_parity.py`; do not edit by hand.
 
 - dump executable: `build/gebt_state_dump`
-- cases compared: **12** ok, **0** skipped, **0** failed
+- cases compared: **18** ok, **0** skipped, **0** failed
 - case registry: `mirror_static.CASES` + `mirror_dynamic.CASES` minus `mirror_dynamic.SKIPPED`
 - criterion: `steps`, `dt` and the node count must match; every state component
   `[ux, uy, uz, qw, qx, qy, qz]` satisfies `|python - cpp| <= atol + rtol * |cpp|`
@@ -22,9 +22,15 @@ C++ public facade (`gebt::api` via `tests/state_dump.cpp`) vs the Python public 
 | rollup | 15 | 1 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | static_load_bisection | 15 | 2 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | two_beam_joint | 14 | 1 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_compound_rotation | 7 | 100 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_dynamic_composite | 5 | 200 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_mass_force | 1 | 1000 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_massless | 7 | 10 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_precession | 1 | 500 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_revolute_joint | 8 | 5 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_rotating_beam | 6 | 10 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_rotation_control | 7 | 10 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_spring_mass | 2 | 1000 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 
 ## Skipped / failed cases
 
@@ -50,10 +56,13 @@ otherwise taken from `<repo>/build/gebt_state_dump`. Each run rewrites this file
   configure this same `gebt::api` facade (`src/api/c_api.cpp`), so both ends run the
   same compiled code on the same input.  The tolerance above is the harness contract
   for a Python side built differently, not slack the current result needs.
-- **Joint cases use the same ghost beam on both sides.**  ABI v1 has no node-only body,
-  so `mirror_dynamic` materialises a standalone node as a zero-mass, zero-stiffness
-  beam; `tests/state_dump.cpp` does exactly the same, then drops those inert rows from
-  the printed state (the Python `CaseRun` drops them too).
+- **Standalone nodes are built the same way on both sides.**  ABI v1.1 has node-only
+  bodies, so the mass/spring/rotation-control cases create their hub, mass and ground
+  nodes with `Model.add_node` / `InterfaceBuilder::AddNode`; `xval_massless` does the
+  same for its massless hub.  The three joint cases that predate v1.1 (`bearing_chain`,
+  `hub_multi_blade`, `revolute_joint`) still materialise their massless nodes as a
+  zero-mass, zero-stiffness beam on both sides, and both sides drop those inert rows
+  from the printed state.
 - **`static_load_bisection` compares part 1** (the full-load rollup), as documented on
   `mirror_static.MirrorCaseRun`; both sides still run part 2, hence `steps = 2`.
 - **`curved_bending` is driven through `step::Step()` on both sides** (the bisection),
@@ -61,28 +70,20 @@ otherwise taken from `<repo>/build/gebt_state_dump`. Each run rewrites this file
   *public API* paths, as `mirror_static` documents.
 - **`dt` is the value in `CaseRun`**: 0.0 for the static cases even though the solver
   parameter `h` is 1.0; `steps` is the number of solve calls the mirror makes.
-- **`xval_rotating_beam` and `xval_massless` are parity candidates even though their
-  *golden* comparison is skipped** (`mirror_dynamic.GOLDEN_SKIPS`: ABI v1's
-  `add_beam(root_velocity=...)` also initialises the centripetal `vd0`, unlike the C++
-  fixture).  The C++ dump calls the same facade entry point, so both sides share that
-  convention and their final states are still compared like-for-like; the golden-level
-  statement stays in `GOLDEN_SKIPS`, where it belongs.
+- **`xval_rotating_beam` and `xval_massless` now match their goldens strictly.**  Both
+  ends pass `root_velocity_sets_acceleration=false` (ABI v1.1), reproducing the C++
+  fixture's velocity-only initial state, so the C++ dump and the Python mirror agree
+  bit for bit *and* both reproduce the golden trajectory.
 
 ## Cases with no Python mirror (not parity candidates)
 
-The 11 `mirror_dynamic.SKIPPED` cases cannot be built through ABI v1 at
-all, so neither side has a CaseRun to compare.  Their recorded reasons:
+The 5 `mirror_dynamic.SKIPPED` cases cannot be built through ABI v1.1,
+so neither side has a CaseRun to compare.  Their recorded reasons:
 
 | case | reason |
 |---|---|
-| `xval_beam_damping` | its initial velocity is the first eigenvector of K v = lambda M v, exported with ExtractSystemMatrices() (tests/xval_beam_damping.cpp:1-30); ABI v1 has no system-matrix export, so the golden's starting state cannot be reproduced. |
-| `xval_compound_rotation` | needs a RotationControl composed with a prescribed azimuth rotation (tests/xval_compound_rotation.cpp); ABI v1 has no RotationControl constraint. |
-| `xval_generator_torque` | needs a revolute joint carrying an applied generator torque and three extra massless chain nodes (tests/xval_generator_torque.cpp:14-16,34-49); ABI v1 has neither a joint torque input nor node-only bodies. |
-| `xval_heavy_top` | needs a MassElement (rigid body m=15, J=diag(...)) under gravity and a 3-row spherical joint (tests/xval_heavy_top.cpp); ABI v1 has no mass element and no spherical joint. |
-| `xval_heavy_top_regression` | same MassElement + spherical-joint model as xval_heavy_top (tests/heavy_top_case.hpp). |
-| `xval_iea15mw` | the 11-node geometry carries a reference twist and per-node explicit positions (xval/data/iea15mw_beam.tsv, tests/xval_iea15mw.cpp:33-90); ABI v1 derives nodes from a plain reference axis and has no twist arrays, so the model cannot be rebuilt exactly (and 1000 steps are out of scope for this mirror). |
-| `xval_mass_force` | needs a free MassElement driven by nodal force/torque (tests/xval_mass_force.cpp); ABI v1 has no mass element. |
-| `xval_precession` | needs a free rigid body (MassElement with inertia) (tests/xval_precession.cpp); ABI v1 has no mass element. |
-| `xval_revolute_joint` | needs two extra massless hub/ground nodes and a zero-axis revolute joint exercising the normalised-offset fallback (tests/xval_revolute_joint.cpp:34-53); node-only bodies do not exist in ABI v1, and the 0.1 rad/s initial spin hits the same vd0 convention gap as xval_rotating_beam. |
-| `xval_rotation_control` | needs Model::AddRotationControl (tests/xval_rotation_control.cpp:39-46) to pin the pitch about x; ABI v1 exposes no RotationControl constraint. |
-| `xval_spring_mass` | needs a SpringElement between a fixed node and a MassElement (tests/xval_spring_mass.cpp); ABI v1 has neither. |
+| `xval_beam_damping` | the golden's initial velocity is the first eigenvector of K v = lambda M v, obtained from ExtractSystemMatrices() (tests/xval_beam_damping.cpp:1-30).  ABI v1.1 can set an arbitrary initial velocity per beam root and per standalone node, but it exposes no system-matrix export, so that eigenvector cannot be recomputed through the binding. |
+| `xval_generator_torque` | the golden applies a generator torque through the revolute joint's torque pointer (tests/xval_generator_torque.cpp:14-16,34-49); ABI v1.1 has revolute joints but no joint torque input, so the load cannot be applied.  (The three extra massless chain nodes it also needs are no longer an obstacle: standalone nodes exist since v1.1.) |
+| `xval_heavy_top` | the model needs a 3-row spherical joint (tests/xval_heavy_top.cpp, tests/heavy_top_case.hpp); ABI v1.1 has fixed/prescribed/rigid/revolute/rotation-control constraints only -- a spherical joint is a distinct constraint kind with its own normalised-offset residual, and composing three revolutes is a different model.  (The MassElement the case also needs is available since v1.1.) |
+| `xval_heavy_top_regression` | same spherical-joint model as xval_heavy_top (tests/heavy_top_case.hpp): the 3-row joint is not one of the five ABI v1.1 constraint kinds. |
+| `xval_iea15mw` | the 11-node geometry carries a reference-twist array and per-node explicit positions (xval/data/iea15mw_beam.tsv, tests/xval_iea15mw.cpp:33-90); ABI v1.1 still derives nodes from a plain reference axis with no twist distribution, so the model cannot be rebuilt exactly (and 1000 steps are out of scope for this mirror). |

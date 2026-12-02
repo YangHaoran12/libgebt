@@ -41,7 +41,7 @@
 ```c
 /* gebt_c.h —— 草案（最终以 include/gebt/gebt_c.h 为准）。返回值缓冲区由调用方提供，容量不足时
  * 返回长度要求。整型字段一律 size_t（状态返回 int）；v1 只承诺 64 位平台。 */
-#define GEBT_ABI_VERSION 0x00010000u
+#define GEBT_ABI_VERSION 0x00010001u  /* v1.1 */
 typedef struct { size_t struct_size; size_t abi_version; } gebt_header;
 
 /* 状态码见 abi_overview.md / abi_error_model.md；冻结、只追加。 */

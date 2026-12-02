@@ -4,7 +4,7 @@
 
 | # | 决策 | 结论 | 备忘 |
 |---|---|---|---|
-| D0 | v1 范围 | **梁 + 4 种约束**（Fixed / Prescribed / RigidJoint / RevoluteJoint）；Mass/Spring、RotationControl、3 行球铰、关节力矩留到 v1.1（因为 `gebt::api` 门面目前只覆盖 v1 范围）。 | [abi_array_layout.md](abi_array_layout.md) |
+| D0 | v1 范围 | **梁 + 4 种约束**（Fixed / Prescribed / RigidJoint / RevoluteJoint）。v1.1 已接入门面的新能力：**独立节点、点质量/弹簧元素、RotationControl（kind 4）、初值分解标志**；3 行球铰与关节力矩仍未实现。 | [abi_array_layout.md](abi_array_layout.md) |
 | D1 | handle 粒度 | **两级 C ABI**：`gebt_model`（finalize 前可写、之后冻结）+ `gebt_system`（每次求解一份 State/Beams/λ/参数/存档，对 model 做深拷贝快照）。单对象只在绑定层：Python/Julia 的 `Simulation` 持有 model+system。 | [abi_handle_design.md](abi_handle_design.md) |
 | D2 | 错误模型 | **状态码 + per-handle last_error 两段式**；`0` 成功、`<0` 错误、`>0` 非错误状态；诊断回调只作日志，不作错误通道；异常绝不跨 C 边界（边界一处 `Guard` 转码）。 | [abi_error_model.md](abi_error_model.md) |
 | D3 | 数组/矩阵布局与整型 | 6×6 **一律 36 个 double、行主序**（`m[6*行+列]`），不收 21 值；节点记录 **AoS**；批量接口 `(handle, T* buf, first, count, stride_bytes)`，`stride_bytes==0` 表示紧凑。**整型字段一律 `size_t`，状态返回 `int`；v1 只承诺 64 位平台**（`sizeof(size_t)==8`，别无其他整型宽度）。 | [abi_array_layout.md](abi_array_layout.md) |
@@ -46,10 +46,14 @@ enum {
 ```
 
 `-1..-8` 与 `+1` 永不变义、不复用；新错误从 `-9` 起追加，新非错误状态从 `+2` 起追加。
-`gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（0x00010000），返回类型 `size_t`；跨界描述符首字段
-`size_t struct_size; size_t abi_version;`（16 B），字段只追加。
+`gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（0x00010001），返回类型 `size_t`；跨界描述符首字段
+`size_t struct_size; size_t abi_version;`（16 B），字段只追加。v1.1 在 v1.0 之上**只追加**：`gebt_beam_input`
+尾部加 `root_velocity_sets_acceleration`（352→360 B），`gebt_constraint` 尾部加 `control`（152→160 B），
+新增 `gebt_mass_element`/`gebt_spring_element` 与四个入口函数（见下）。v1.0 调用方的描述符更小且
+`abi_version` 不符，会在每个 `add_*`/`set_*`/`step` 入口被 `GEBT_INVALID_ARGUMENT` 拒绝；v1 未发布，
+因此没有兼容负担，重新编译即可。
 
-### 结构体（v1 冻结）
+### 结构体（v1.1 冻结）
 
 | 类型 | 大小 | 说明 |
 |---|---|---|
@@ -60,8 +64,10 @@ enum {
 | `gebt_node_data` | 264 B | `id(size_t), position[7], displacement[7], velocity[6], acceleration[6], loads[6]`（共 32 double） |
 | `gebt_node_loads` | 48 B | `loads[6]`，全局系，赋值为 `SetLoads` 语义 |
 | `gebt_section` | 600 B | header + `s` + 满 36 质量 + 满 36 刚度 |
-| `gebt_beam_input` | 352 B | header + 引用轴/截面/求积/阻尼/根边界（逐字段 offset 见 arrays 文档） |
-| `gebt_constraint` | 152 B | header + 约束定义；v1 的 `kind` 只含 Fixed/Prescribed/RigidJoint/RevoluteJoint |
+| `gebt_beam_input` | 360 B | header + 引用轴/截面/求积/阻尼/根边界 + `root_velocity_sets_acceleration`（逐字段 offset 见 arrays 文档） |
+| `gebt_constraint` | 160 B | header + 约束定义（`kind` 0..4）；`control` 为 RotationControl 的初始控制角 |
+| `gebt_mass_element` | 312 B | header + `node` + 材料系 6×6 质量矩阵 `M_star`（行主序），v1.1 |
+| `gebt_spring_element` | 48 B | header + `node0`/`node1`/`stiffness`/`undeformed_length`，v1.1 |
 | `gebt_params` | 96 B | `dynamic/static_load_bisection, dt, rho_inf, atol, rtol, max_iter, static_load_retries` |
 | `gebt_step_result` | 80 B | `converged, iterations, solve_attempts, load_factor, linear_solve_failed, err_buf/err_cap/err_len` |
 
@@ -71,13 +77,14 @@ enum {
 **行主序**：`gebt_matrix6` 与 `api::Matrix6`（行主序嵌套 array）可 memcpy；`api::Matrix6 → Eigen Mat6`
 必须显式转置一次（Eigen 默认列主序）。转换只发生在 `gebt::api` 边界。
 
-### 函数族（v1）
+### 函数族（v1.1）
 
 ```c
 /* model：单线程构建；finalize 冻结 */
 gebt_model_create / destroy / clone
 gebt_model_add_beam(desc, size_t* body) / add_constraint(desc, size_t* id)
-                                                    /* v1：只有梁与 4 种约束 */
+gebt_model_add_node(desc, size_t* id)              /* v1.1：独立节点，id 为最终全局 id */
+gebt_model_add_mass_element(desc) / add_spring_element(desc)   /* v1.1：点质量 / 轴向弹簧 */
 gebt_model_set_gravity / num_nodes / num_constraint_dofs
 gebt_model_finalize
 
@@ -87,7 +94,7 @@ gebt_system_step
 gebt_system_set_node_load / set_node_loads / add_node_loads   /* node/id 均为 size_t */
 gebt_system_get_node_states            /* (out, first, count, stride_bytes) */
 gebt_system_set_prescribed             /* 按约束 id(size_t) 更新 u[7] */
-gebt_system_set_control                /* revolute 力矩 / rotation-control 角度，per-system */
+gebt_system_set_constraint_control     /* v1.1：按约束 id 更新 RotationControl 角度(rad) */
 gebt_system_get_constraint_loads
 gebt_system_save / restore
 gebt_system_num_nodes / num_constraint_rows / time / time_step_index
@@ -107,6 +114,22 @@ gebt_system_num_nodes / num_constraint_rows / time / time_step_index
 
 ## 2. 实现状态
 
+- **2026-12-02**：C ABI v1.1 已实现：新增 `gebt_model_add_node`（消费此前一直未被使用的
+  `gebt_node_input`；独立节点编号 0..n-1，位于梁节点之前）、`gebt_model_add_mass_element`、
+  `gebt_model_add_spring_element`、`gebt_system_set_constraint_control`；`gebt_beam_input` 尾部追加
+  `root_velocity_sets_acceleration`（352→360 B），`gebt_constraint` 尾部追加 `control` 且 `kind` 扩到
+  RotationControl（4，152→160 B）；新增 312 B `gebt_mass_element` 与 48 B `gebt_spring_element`。
+  `_Static_assert`/`static_assert` 与 `capi_header_c11` 同步。新增 `capi_elements`：C ABI 与 C++
+  门面构建同一模型逐步对比（质量-弹簧 20 步、RotationControl 10 步与控制角 0.3 的初值，最差
+  **0.0**），初值两模式（velocity-only vs 刚体场）与解析式 `ω×(ω×r)` 的最差误差 **0.0**；
+  `capi_contract` 补 v1.0 描述符拒绝路径。`ctest` **38/38**。
+- **2026-12-02（Python 镜像/parity 同步 v1.1）**：`bindings/python` 已升到 v1.1 布局（360 B
+  `BeamInput`、160 B `Constraint`、216 B `NodeInput`、312 B `MassElement`、48 B `SpringElement`），
+  新增 `Model.add_node`/`add_mass_element`/`add_spring_element`、`gebt.RotationControl`、
+  `System.set_constraint_control` 与 `add_beam(root_velocity_sets_acceleration=...)`。Python
+  测试 **92 passed / 5 skipped**：9 个 `xval/*.tsv` golden 按各自 `atol/rtol` 严格复现（此前
+  skip 的 `xval_rotating_beam`、`xval_massless` 因 velocity-only 初值恢复严格比对），
+  `test_parity.py` 经 `build/gebt_state_dump` 对比 18 个静态/动态算例，每个分量差 **0.0**。
 - **2026-12-01**：`gebt::api` 门面（v1：梁 + 4 种约束）已实现并验收：`ctest` 37/37，
   facade 复现 `dynamic_composite` golden（5.3e-10），4 种约束与低层构造逐位一致。
   下一步：C 头 + 薄壳（本文件第 1 节），再 Python ctypes。
@@ -154,5 +177,8 @@ gebt_system_num_nodes / num_constraint_rows / time / time_step_index
 - [ ] save → step → restore → step 与直接 step 等价（λ 一并回滚）。
 - [ ] 两线程各 step 一个 system，结果与串行一致，TSan 干净。
 - [ ] 非收敛 step 返回 `GEBT_OK` + `converged=0`；`linear_solve_failed` 可观测。
-- [ ] 旧尺寸描述符（`struct_size` 较小）调用新库返回 OK；缓冲不足返回 `-4` 且给出所需长度。
+- [ ] v1.0 描述符（`struct_size` 352/152 或 `abi_version` 0x00010000）被 `-1` 明确拒绝（v1 未发布）；缓冲不足返回 `-4` 且给出所需长度。
 - [ ] 14 个 xval golden 经 C ABI + Python 全绿；非对称 6×6 矩阵行列主序一致性测试通过。
+      （现状：14 个由 ctest 门禁；其中 9 个经 Python API 严格复现，C++ 门面 vs Python 的
+      parity 覆盖 18 个静态/动态算例、本 checkout 逐位一致；剩余 5 个 Python skip 见
+      `mirror_dynamic.SKIPPED`。）

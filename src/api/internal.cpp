@@ -466,6 +466,18 @@ Mat6 ToMat6(const Matrix6& m) {
     return out;
 }
 
+Node MakeStandaloneNode(const NodeInput& input) {
+    Node node;
+    node.s = 0.;  // no element, so no parametric location
+    node.x0 = ToVec3(input.x0);
+    node.q0 = ToQuat(input.x0);
+    node.u0 = ToVec3(input.u0);
+    node.qu0 = ToQuat(input.u0);
+    node.v0 = ToVec6(input.v0);
+    node.vd0 = ToVec6(input.vd0);
+    return node;
+}
+
 //------------------------------------------------------------------------------
 // Validation
 //------------------------------------------------------------------------------
@@ -668,7 +680,16 @@ void PositionBodyInSpace(const RootInput& root, std::vector<Node>& nodes) {
         node.v0.tail<3>() = omega;
 
         const Vec3 r_a = (node.x0 + node.u0) - root_location;
-        const Vec3 angular_contribution = alpha.cross(r_a) + omega.cross(omega.cross(r_a));
+        Vec3 angular_contribution = alpha.cross(r_a);
+        if (root.velocity_sets_acceleration) {
+            // The full rigid-body field: an element of the body at r also accelerates towards the
+            // axis by omega x (omega x r). This is the v1.0 behaviour and kynema's
+            // Node::SetVelocity/SetAcceleration pair.
+            angular_contribution += omega.cross(omega.cross(r_a));
+        }
+        // false: only the tangential (Euler) term. A caller that supplied a velocity and no
+        // acceleration then gets vd0 == 0 exactly, which is the initial condition the reference
+        // implementation's velocity-only tests actually have.
         node.vd0.head<3>() = acceleration + angular_contribution;
         node.vd0.tail<3>() = alpha;
     }

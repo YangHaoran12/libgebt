@@ -91,6 +91,15 @@ gebt_params MakeParams() {
 }  // namespace
 
 int main() {
+    // ---- the v1.1 ABI this test is compiled against -----------------------------------------
+    if (gebt_abi_version() != GEBT_ABI_VERSION || GEBT_ABI_VERSION != 0x00010001u) {
+        return Fail("unexpected GEBT_ABI_VERSION");
+    }
+    if (sizeof(gebt_beam_input) != 360u || sizeof(gebt_constraint) != 160u ||
+        sizeof(gebt_mass_element) != 312u || sizeof(gebt_spring_element) != 48u) {
+        return Fail("unexpected descriptor sizes");
+    }
+
     // ---- the golden ------------------------------------------------------------------------
     const std::string golden_path = std::string{GEBT_XVAL_GOLDEN_DIR} + "/dynamic_composite.tsv";
     gebt::xval::Golden golden;
@@ -131,6 +140,7 @@ int main() {
     beam.section_refinement = static_cast<size_t>(kNodes - 1);
     beam.root_kind = 1u;  // Fixed root (a zero-displacement PrescribedBC)
     beam.root_position = IdentityPose();
+    beam.root_velocity_sets_acceleration = 1u;  // v1.1: v1.0 rigid-body field (velocity is zero)
     beam.ref_s = ref_s;
     beam.ref_pts = ref_pts;
     beam.n_ref = 2;

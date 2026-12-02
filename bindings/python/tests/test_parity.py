@@ -8,6 +8,11 @@ accepted node state in the shared ``mirror_common.CaseRun`` format:
 * C++: ``tests/state_dump.cpp`` (``build/gebt_state_dump <case>``), driven through the public
   ``gebt::api`` facade (``InterfaceBuilder`` / ``BeamBuilder`` / ``BeamInterface``).
 
+Since ABI v1.1 the dynamic registry also covers standalone nodes, point masses, springs and
+``RotationControl`` (``xval_mass_force``, ``xval_precession``, ``xval_spring_mass``,
+``xval_rotation_control``, ``xval_compound_rotation``, ``xval_revolute_joint``), and the two
+rotating-beam cases reproduce their goldens strictly (the velocity-only root initial state).
+
 The C++ side is deliberately *not* the low-level ``gebt::Model`` API the ``tests/*.cpp`` drivers
 use: it is the same facade the C ABI (and therefore the Python package) calls, so what this test
 gates is the wiring -- element order, quadrature, root handling, constraints, loads, solver
@@ -197,10 +202,13 @@ class ParityReport:
             "  configure this same `gebt::api` facade (`src/api/c_api.cpp`), so both ends run the",
             "  same compiled code on the same input.  The tolerance above is the harness contract",
             "  for a Python side built differently, not slack the current result needs.",
-            "- **Joint cases use the same ghost beam on both sides.**  ABI v1 has no node-only body,",
-            "  so `mirror_dynamic` materialises a standalone node as a zero-mass, zero-stiffness",
-            "  beam; `tests/state_dump.cpp` does exactly the same, then drops those inert rows from",
-            "  the printed state (the Python `CaseRun` drops them too).",
+            "- **Standalone nodes are built the same way on both sides.**  ABI v1.1 has node-only",
+            "  bodies, so the mass/spring/rotation-control cases create their hub, mass and ground",
+            "  nodes with `Model.add_node` / `InterfaceBuilder::AddNode`; `xval_massless` does the",
+            "  same for its massless hub.  The three joint cases that predate v1.1 (`bearing_chain`,",
+            "  `hub_multi_blade`, `revolute_joint`) still materialise their massless nodes as a",
+            "  zero-mass, zero-stiffness beam on both sides, and both sides drop those inert rows",
+            "  from the printed state.",
             "- **`static_load_bisection` compares part 1** (the full-load rollup), as documented on",
             "  `mirror_static.MirrorCaseRun`; both sides still run part 2, hence `steps = 2`.",
             "- **`curved_bending` is driven through `step::Step()` on both sides** (the bisection),",
@@ -208,17 +216,15 @@ class ParityReport:
             "  *public API* paths, as `mirror_static` documents.",
             "- **`dt` is the value in `CaseRun`**: 0.0 for the static cases even though the solver",
             "  parameter `h` is 1.0; `steps` is the number of solve calls the mirror makes.",
-            "- **`xval_rotating_beam` and `xval_massless` are parity candidates even though their",
-            "  *golden* comparison is skipped** (`mirror_dynamic.GOLDEN_SKIPS`: ABI v1's",
-            "  `add_beam(root_velocity=...)` also initialises the centripetal `vd0`, unlike the C++",
-            "  fixture).  The C++ dump calls the same facade entry point, so both sides share that",
-            "  convention and their final states are still compared like-for-like; the golden-level",
-            "  statement stays in `GOLDEN_SKIPS`, where it belongs.",
+            "- **`xval_rotating_beam` and `xval_massless` now match their goldens strictly.**  Both",
+            "  ends pass `root_velocity_sets_acceleration=false` (ABI v1.1), reproducing the C++",
+            "  fixture's velocity-only initial state, so the C++ dump and the Python mirror agree",
+            "  bit for bit *and* both reproduce the golden trajectory.",
             "",
             "## Cases with no Python mirror (not parity candidates)",
             "",
-            f"The {len(excluded)} `mirror_dynamic.SKIPPED` cases cannot be built through ABI v1 at",
-            "all, so neither side has a CaseRun to compare.  Their recorded reasons:",
+            f"The {len(excluded)} `mirror_dynamic.SKIPPED` cases cannot be built through ABI v1.1,",
+            "so neither side has a CaseRun to compare.  Their recorded reasons:",
             "",
             "| case | reason |",
             "|---|---|",

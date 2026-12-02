@@ -56,4 +56,20 @@ ConstraintInput ConstraintInput::RevoluteJoint(std::size_t base, std::size_t tar
     return constraint;
 }
 
+// Pin the relative rotation about `axis` to `control` radians. Unlike the revolute joint this is
+// a 6-row constraint (the low-level RotationControl is "RigidJoint with the axial rotation driven"),
+// and the axis is deliberately passed through untouched: the core normalises it at evaluation and,
+// like Model::AddRotationControl, does not reject a zero axis at build time.
+ConstraintInput ConstraintInput::RotationControl(std::size_t base, std::size_t target,
+                                                 const Vector3& axis,
+                                                 double control) noexcept {
+    ConstraintInput constraint;
+    constraint.kind = ConstraintKind::RotationControl;
+    constraint.node_a = base;
+    constraint.node_b = target;
+    constraint.axis = axis;
+    constraint.control = control;
+    return constraint;
+}
+
 }  // namespace gebt::api

@@ -1,5 +1,5 @@
 # C ABI 错误模型设计
-> 只读设计备忘（不改代码、不提交）。**入口命名与 handle 分层以 [abi_overview.md](abi_overview.md) 为准。**C ABI 头文件 `include/gebt/gebt_c.h`（v1 已实现；`include/gebt/api/types.hpp:19`）是入口名的唯一依据；本文只定错误模型。事实基准：libgebt `dev`、kynema-fmb `be5bd1b`。
+> 只读设计备忘（不改代码、不提交）。**入口命名与 handle 分层以 [abi_overview.md](abi_overview.md) 为准。**C ABI 头文件 `include/gebt/gebt_c.h`（v1.1 已实现，`GEBT_ABI_VERSION == 0x00010001`；`include/gebt/api/types.hpp:19`）是入口名的唯一依据；本文只定错误模型。事实基准：libgebt `dev`、kynema-fmb `be5bd1b`。
 
 ## 结论
 - 采用 **方案 C（分层混合）**：可失败入口一律返回 `int` 状态码（`typedef int gebt_status`），详情写入 per-handle `last_error`（两段式长度查询 + 调用方缓冲）；回调只做诊断日志，**永不是错误通道**，可不注册。

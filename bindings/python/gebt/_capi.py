@@ -2,7 +2,7 @@
 
 This module owns everything layout-related:
 
-* the ctypes structs and the frozen ABI v1 sizes (asserted at import time);
+* the ctypes structs and the frozen ABI v1.1 sizes (asserted at import time);
 * :data:`NODE_DTYPE`, the numpy structured dtype that matches ``gebt_node_data`` (264 B);
 * the shared-library loader (``GEBT_LIB`` -> package ``_libs/`` -> repo ``build/`` ->
   ``find_library``);
@@ -29,6 +29,8 @@ __all__ = [
     "ABI_VERSION",
     "GEBT_ABI_VERSION",
     "GEBT_ERROR_MESSAGE_MAX",
+    "CONSTRAINT_KINDS",
+    "CONSTRAINT_KIND_NAMES",
     "NODE_DTYPE",
     "NODE_COLUMNS",
     "NODE_FIELD_ID",
@@ -56,10 +58,21 @@ __all__ = [
 # ---------------------------------------------------------------------------------------------
 # Version, status codes and error-message size (frozen by include/gebt/gebt_c.h)
 # ---------------------------------------------------------------------------------------------
-GEBT_ABI_VERSION = 0x00010000
+GEBT_ABI_VERSION = 0x00010001
 ABI_VERSION = GEBT_ABI_VERSION  # convenience alias
 _ABI_MAJOR = (GEBT_ABI_VERSION >> 16) & 0xFFFF
 GEBT_ERROR_MESSAGE_MAX = 1024
+
+#: ``gebt_constraint.kind`` values, by the name the Python descriptors use.
+CONSTRAINT_KINDS = {
+    "fixed": 0,
+    "prescribed": 1,
+    "rigid_joint": 2,
+    "revolute_joint": 3,
+    "rotation_control": 4,
+}
+#: Inverse of :data:`CONSTRAINT_KINDS` (0..4 -> name).
+CONSTRAINT_KIND_NAMES = {value: name for name, value in CONSTRAINT_KINDS.items()}
 
 GEBT_OK = 0
 GEBT_NOT_CONVERGED = 1  # non-error status, reserved in v1
@@ -177,7 +190,11 @@ class Matrix6(ctypes.Structure):
 
 
 class NodeInput(ctypes.Structure):
-    """One node of a beam's initial displacement field. 216 B (not used by ABI v1)."""
+    """One node of a beam's initial displacement field, and the input of ``gebt_model_add_node``.
+
+    216 B.  As a **standalone** node (ABI v1.1) ``x0``/``u0``/``v0``/``vd0`` are stored verbatim
+    (no rigid-body decomposition) and ``s`` is ignored; the record carries no version header.
+    """
 
     _fields_ = [
         ("x0", Pose),
@@ -219,7 +236,7 @@ class Section(ctypes.Structure):
 
 
 class BeamInput(ctypes.Structure):
-    """One beam body descriptor. 352 B."""
+    """One beam body descriptor. 360 B (v1.1: +``root_velocity_sets_acceleration`` @352)."""
 
     _fields_ = [
         ("h", Header),
@@ -238,6 +255,9 @@ class BeamInput(ctypes.Structure):
         ("n_ref", ctypes.c_size_t),
         ("sections", ctypes.POINTER(Section)),
         ("n_sections", ctypes.c_size_t),
+        # v1.1: 0 = root_velocity only sets v0 (vd0 has no centripetal term),
+        # nonzero = the full v1.0 rigid-body field (centripetal w x (w x r) included).
+        ("root_velocity_sets_acceleration", ctypes.c_size_t),
     ]
 
 
@@ -274,7 +294,12 @@ class StepResult(ctypes.Structure):
 
 
 class Constraint(ctypes.Structure):
-    """One constraint. 152 B. ``kind``: 0 Fixed, 1 Prescribed, 2 RigidJoint, 3 RevoluteJoint."""
+    """One constraint. 160 B.
+
+    ``kind``: 0 Fixed, 1 Prescribed, 2 RigidJoint, 3 RevoluteJoint, 4 RotationControl (v1.1).
+    ``control`` (v1.1, @152) is the RotationControl's commanded relative angle in radians; it is
+    ignored for the other kinds.
+    """
 
     _fields_ = [
         ("h", Header),
@@ -286,6 +311,37 @@ class Constraint(ctypes.Structure):
         ("axis", Vec3),
         ("prescribed_u", Vec3),
         ("prescribed_q", ctypes.c_double * 4),
+        ("control", ctypes.c_double),
+    ]
+
+
+class MassElement(ctypes.Structure):
+    """Point mass / rigid body attached to a node. 312 B (v1.1 descriptor).
+
+    ``M_star`` is the 6x6 mass matrix in the MATERIAL frame, row major, in the same
+    ``[axial, shear1, shear2, bend1, bend2, torsion]`` order as ``gebt_section.mass``.
+    """
+
+    _fields_ = [
+        ("h", Header),
+        ("node", ctypes.c_size_t),
+        ("M_star", Matrix6),
+    ]
+
+
+class SpringElement(ctypes.Structure):
+    """One axial spring between two nodes. 48 B (v1.1 descriptor).
+
+    The force is ``k * (l0 / l - 1) * (x1 - x0 + u1 - u0)``; ``undeformed_length`` is the natural
+    length, not a slack.
+    """
+
+    _fields_ = [
+        ("h", Header),
+        ("node0", ctypes.c_size_t),
+        ("node1", ctypes.c_size_t),
+        ("stiffness", ctypes.c_double),
+        ("undeformed_length", ctypes.c_double),
     ]
 
 
@@ -308,7 +364,7 @@ def _require_offset(ctype, field: str, expected: int) -> None:
 
 
 def _check_layout() -> None:
-    """Pin the frozen ABI v1 layout at import time (no library needed)."""
+    """Pin the frozen ABI v1.1 layout at import time (no library needed)."""
     for ctype, expected in (
         (Header, 16),
         (Vec3, 24),
@@ -319,13 +375,20 @@ def _check_layout() -> None:
         (NodeData, 264),
         (NodeLoads, 48),
         (Section, 600),
-        (BeamInput, 352),
+        (BeamInput, 360),
         (Params, 96),
         (StepResult, 80),
-        (Constraint, 152),
+        (Constraint, 160),
+        (MassElement, 312),
+        (SpringElement, 48),
     ):
         _require_size(ctype, expected)
     for ctype, field, expected in (
+        (NodeInput, "x0", 0),
+        (NodeInput, "u0", 56),
+        (NodeInput, "v0", 112),
+        (NodeInput, "vd0", 160),
+        (NodeInput, "s", 208),
         (NodeData, "id", 0),
         (NodeData, "position", 8),
         (NodeData, "displacement", 64),
@@ -339,8 +402,11 @@ def _check_layout() -> None:
         (BeamInput, "root_kind", 96),
         (BeamInput, "root_u", 104),
         (BeamInput, "root_position", 160),
+        (BeamInput, "root_velocity", 216),
+        (BeamInput, "root_acceleration", 264),
         (BeamInput, "ref_s", 312),
         (BeamInput, "sections", 336),
+        (BeamInput, "root_velocity_sets_acceleration", 352),
         (Params, "dynamic", 16),
         (Params, "dt", 24),
         (Params, "gravity", 72),
@@ -348,8 +414,22 @@ def _check_layout() -> None:
         (StepResult, "load_factor", 48),
         (StepResult, "err_buf", 56),
         (Constraint, "kind", 16),
+        (Constraint, "derive_offset", 24),
+        (Constraint, "node_a", 32),
+        (Constraint, "node_b", 40),
         (Constraint, "offset", 48),
+        (Constraint, "axis", 72),
+        (Constraint, "prescribed_u", 96),
         (Constraint, "prescribed_q", 120),
+        (Constraint, "control", 152),
+        (MassElement, "h", 0),
+        (MassElement, "node", 16),
+        (MassElement, "M_star", 24),
+        (SpringElement, "h", 0),
+        (SpringElement, "node0", 16),
+        (SpringElement, "node1", 24),
+        (SpringElement, "stiffness", 32),
+        (SpringElement, "undeformed_length", 40),
     ):
         _require_offset(ctype, field, expected)
 
@@ -460,11 +540,14 @@ def _bind(lib) -> None:
     char_p = ctypes.POINTER(ctypes.c_char)
     handle_p = ctypes.POINTER(ctypes.c_void_p)
     node_data_p = ctypes.POINTER(NodeData)
+    node_input_p = ctypes.POINTER(NodeInput)
     node_loads_p = ctypes.POINTER(NodeLoads)
     section_p = ctypes.POINTER(Section)
     params_p = ctypes.POINTER(Params)
     beam_p = ctypes.POINTER(BeamInput)
     constraint_p = ctypes.POINTER(Constraint)
+    mass_element_p = ctypes.POINTER(MassElement)
+    spring_element_p = ctypes.POINTER(SpringElement)
     pose_p = ctypes.POINTER(Pose)
     vec3_p = ctypes.POINTER(Vec3)
     step_result_p = ctypes.POINTER(StepResult)
@@ -485,6 +568,12 @@ def _bind(lib) -> None:
     lib.gebt_model_set_gravity.restype = status
     lib.gebt_model_add_beam.argtypes = [void_p, beam_p, size_t_p]
     lib.gebt_model_add_beam.restype = status
+    lib.gebt_model_add_node.argtypes = [void_p, node_input_p, size_t_p]
+    lib.gebt_model_add_node.restype = status
+    lib.gebt_model_add_mass_element.argtypes = [void_p, mass_element_p]
+    lib.gebt_model_add_mass_element.restype = status
+    lib.gebt_model_add_spring_element.argtypes = [void_p, spring_element_p]
+    lib.gebt_model_add_spring_element.restype = status
     lib.gebt_model_add_constraint.argtypes = [void_p, constraint_p, size_t_p]
     lib.gebt_model_add_constraint.restype = status
     lib.gebt_model_finalize.argtypes = [void_p]
@@ -513,6 +602,8 @@ def _bind(lib) -> None:
     lib.gebt_system_get_node_states.restype = status
     lib.gebt_system_set_prescribed.argtypes = [void_p, size_t, pose_p]
     lib.gebt_system_set_prescribed.restype = status
+    lib.gebt_system_set_constraint_control.argtypes = [void_p, size_t, ctypes.c_double]
+    lib.gebt_system_set_constraint_control.restype = status
     lib.gebt_system_get_constraint_loads.argtypes = [void_p, double_p, size_t, size_t_p]
     lib.gebt_system_get_constraint_loads.restype = status
     lib.gebt_system_save.argtypes = [void_p]
@@ -589,7 +680,7 @@ def loaded_library_path():
 
 
 def abi_version() -> int:
-    """Return the C ABI version reported by the loaded library (``0x00010000`` for v1)."""
+    """Return the C ABI version reported by the loaded library (``0x00010001`` for v1.1)."""
     return int(_lib().gebt_abi_version())
 
 

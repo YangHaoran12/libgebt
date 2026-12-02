@@ -1,10 +1,15 @@
 # C ABI 数组与内存布局
 
+> **修订（2026-12-02，ABI v1.1）**：在 v1.0 之上只追加——`gebt_beam_input` 尾部加
+> `root_velocity_sets_acceleration`（352→360 B）、`gebt_constraint` 尾部加 `control`（152→160 B）、
+> 新增 `gebt_mass_element`（312 B）与 `gebt_spring_element`（48 B）；`gebt_node_input` 由
+> `gebt_model_add_node` 消费（`s` 字段对独立节点忽略）。版本号 `0x00010001`。
+>
 > **修订（2026-12-01）**：C ABI 的整型字段统一为 `size_t`（状态返回仍是 `int`），并去掉描述符
 > 类型名的后缀（梁与截面现名 `gebt_beam_input`/`gebt_section`）；尺寸与 `offsetof` 已按 64 位
 > `size_t` 重算，v1 只承诺 64 位平台。
 
-冻结 `include/gebt/gebt_c.h`（v1 已实现；`types.hpp:19-20`）中数组、矩阵与节点缓冲区的布局约定。
+冻结 `include/gebt/gebt_c.h`（v1.1 已实现；`types.hpp:19-20`）中数组、矩阵与节点缓冲区的布局约定。
 **命名与函数签名以 [abi_overview.md](abi_overview.md) 为准**（本文件原先的 `gebt_node_state`/`gebt_model_get_node_states` 已按该文改为 `gebt_node_data`/`gebt_system_get_node_states`）。函数语义与错误码见 [abi_overview.md](abi_overview.md)（历史草案见 [archive/api_design.md](archive/api_design.md)）。证据取自本仓 `include/gebt/*`、`src/system/beam_kernels.cpp`；上游路径 `K = .refsrc/kynema-fmb-be5bd1b-src`、`KT = .refsrc/kynema-fmb-be5bd1b-tests`（相对本仓父目录）。
 
 ## 结论
@@ -15,7 +20,7 @@
 - 四条语义不能动：四元数 `[w,x,y,z]`；6 元序 `[axial,shear1,shear2,bend1,bend2,torsion]`（运动量 `[vx,vy,vz,wx,wy,wz]`）；`s∈[0,1]`；矩阵行主序。
 - Eigen `Mat6` 是列主序，行主序缓冲→`Mat6` 必须转置一次。转换只在 api 层发生，且只有两步：C 结构↔`api::Matrix6` 用 memcpy，`api::Matrix6`↔`Mat6` 用转置。
 - **整型只有一种**：所有结构体的整型字段、所有函数的整型参数与出参一律 `size_t`（id、计数、枚举选择器、迭代次数、容量）。唯一例外是调用状态 `gebt_status`，它保持 `int`（0 成功 / 负数错误 / 正数非错误，错误模型依赖符号位）。因此结构体尺寸随字宽变化——这是用户明确选择的简化：**v1 只承诺 64 位平台**（`sizeof(size_t) == 8`，头文件在非 64 位平台上直接 `_Static_assert` 失败）。
-- 版本与所有权：`struct_size` 只给描述符（当前是 `gebt_section`、`gebt_beam_input`、`gebt_params`、`gebt_step_result`、`gebt_constraint`），按节点批量传的记录直接冻结、不带版本头（`gebt_node_input`/`gebt_node_data`/`gebt_node_loads`；扩展=新结构+新函数）；批量输出由调用方分配，库不分配、不保留调用方指针。
+- 版本与所有权：`struct_size` 只给描述符（当前是 `gebt_section`、`gebt_beam_input`、`gebt_params`、`gebt_step_result`、`gebt_constraint`、`gebt_mass_element`、`gebt_spring_element`），按节点/元素批量传的记录直接冻结、不带版本头（`gebt_node_input`/`gebt_node_data`/`gebt_node_loads`；扩展=新结构+新函数）；批量输出由调用方分配，库不分配、不保留调用方指针。
 - 行/列主序混用**无法在运行时检测**（对称矩阵转置后不变），只能靠命名、文档和"非对称矩阵"一致性测试兜住。
 
 ## 6x6 矩阵：36 vs 21
@@ -47,15 +52,15 @@
 
 **决策：AoS。** 求解器性能与边界布局无关——库内不零拷贝（`State` 是自有 `std::vector`），任何 ABI 读写在返回值里都要 pack 一次；因此布局按调用侧简单来选，而不是按"假设能免拷贝"来选。AoS 让"一节点 = 一个记录"成为唯一索引单位，一个 `stride_bytes` 就能表达 `[::2]` 切片；与 `NodeData`、与 kynema 的 `double*[7]` 同构；Python 侧 `np.zeros(N, D)` 可直接当输出缓冲。代价是单字段视图带步长——需要连续时在 Python 里 `np.ascontiguousarray`，不要为此把 ABI 改成 SoA。内部 SoA 只影响 get/set 的实现（每次 O(N) 打包），不影响布局选择。
 
-> **状态（2026-12-01 修订）**：下面的结构已在 `include/gebt/gebt_c.h` 中实现并通过 C11
-> `_Static_assert`（`src/api/c_api.cpp` 用 `static_assert` 断言同一批数字）；类型与尺寸以头文件为准。
+> **状态（2026-12-02 修订）**：下面的结构已在 `include/gebt/gebt_c.h` 中实现（ABI v1.1）并通过
+> C11 `_Static_assert`（`src/api/c_api.cpp` 用 `static_assert` 断言同一批数字）；类型与尺寸以头文件为准。
 
-## C 结构（代码块，v1 已实现）
+## C 结构（代码块，v1.1 已实现）
 
 ```c
-/* gebt_c.h（v1 已实现；只需 <stddef.h>）。无填充、全 8 字节对齐、无位域、无 bool/enum；
+/* gebt_c.h（v1.1 已实现；只需 <stddef.h>）。无填充、全 8 字节对齐、无位域、无 bool/enum；
    整型字段一律 size_t（唯一例外：gebt_status 是 int）；v1 要求 64 位平台。 */
-#define GEBT_ABI_VERSION 0x00010000u      /* 布局破坏性变更才动主版本；头文件、gebt_abi_version()、本文档三处同步 */
+#define GEBT_ABI_VERSION 0x00010001u      /* v1.1；布局破坏性变更才动主版本；头文件、gebt_abi_version()、本文档三处同步 */
 
 typedef struct { size_t struct_size; size_t abi_version; } gebt_header;  /* 16 B，仅描述符使用 */
 
@@ -63,7 +68,8 @@ typedef struct { double v[3]; }    gebt_vec3;     /* 24 B */
 typedef struct { double p[7]; }    gebt_pose;     /* [x,y,z,qw,qx,qy,qz]，56 B */
 typedef struct { double m[6][6]; } gebt_matrix6;  /* 行主序：m[行][列] == flat[6*行+列]，288 B */
 
-/* 批量输入，一节点一条：gebt_model_add_nodes(h, nodes, n, stride_bytes)。216 B */
+/* 独立节点输入（无版本头，布局冻结），单条：gebt_model_add_node(h, desc, size_t* id)。216 B。
+   独立节点的 x0/u0/v0/vd0 原样存储；`s` 被忽略（梁节点才有参数位置）。 */
 typedef struct {
     gebt_pose x0;      /* @0    参考位姿 [x,y,z,qw,qx,qy,qz]（几何，不是状态） */
     gebt_pose u0;      /* @56   初始位移 + 初始转动位移，w 首 */
@@ -93,9 +99,9 @@ typedef struct {
     gebt_matrix6 stiffness;  /* @312 C*，材料系 */
 } gebt_section;
 
-/* 梁描述符：引用轴关键点 + 截面 + 求积 + 阻尼 + 根边界条件。352 B（已实现，见头文件） */
+/* 梁描述符：引用轴关键点 + 截面 + 求积 + 阻尼 + 根边界条件 + 初值分解标志。360 B（v1.1） */
 typedef struct {
-    gebt_header h;               /* @0   struct_size = 352 */
+    gebt_header h;               /* @0   struct_size = 360 */
     size_t element_order;        /* @16  谱阶 p -> p+1 节点 */
     size_t quadrature_rule;      /* @24  0=GaussLegendre 1=GaussLobatto */
     size_t quadrature_style;     /* @32  0=Segmented 1=WholeBeam */
@@ -111,6 +117,9 @@ typedef struct {
     size_t n_ref;                /* @328 */
     const gebt_section* sections;/* @336 */
     size_t n_sections;           /* @344 */
+    size_t root_velocity_sets_acceleration; /* @352 v1.1：0 = vd0 不含向心项（velocity-only），
+                                               非 0 = 完整刚体场（v1.0 行为）。
+                                               C 结构无成员初值，零初始化即选 velocity-only。 */
 } gebt_beam_input;
 
 /* 求解参数，96 B；步进结果，80 B（头文件里有逐字段 offset） */
@@ -119,15 +128,29 @@ typedef struct { gebt_header h; size_t dynamic; double dt, rho_inf, atol, rtol;
 typedef struct { gebt_header h; size_t converged, linear_solve_failed, iterations, solve_attempts;
                  double load_factor; double* err_buf; size_t err_cap; size_t* err_len; } gebt_step_result;
 
-/* 点质量/刚体 = gebt::MassElement（model.hpp:41-44），296 B；轴向弹簧 = gebt::SpringElement（model.hpp:29-34），32 B */
-typedef struct { size_t node; gebt_matrix6 M_star; } gebt_mass;
-typedef struct { size_t node0, node1; double stiffness, undeformed_length; } gebt_spring;
-
-/* 约束：api::ConstraintInput（inputs.hpp:238-278）。152 B；与其他描述符一样带版本头。
-   core 的 RotationControl / RigidJoint6DOFsTo3DOFs 不在 v1 ABI。 */
+/* 点质量/刚体，v1.1 描述符（带版本头）。312 B：gebt_model_add_mass_element(h, desc)。
+   M_star 材料系、行主序；node 可为独立节点或梁节点（越界在 finalize 报 -2）。 */
 typedef struct {
-    gebt_header h;            /* @0   struct_size = 152，abi_version = GEBT_ABI_VERSION */
-    size_t    kind;            /* @16  0=Fixed 1=Prescribed 2=RigidJoint 3=RevoluteJoint */
+    gebt_header  h;         /* @0   struct_size = 312，abi_version = GEBT_ABI_VERSION */
+    size_t       node;      /* @16 */
+    gebt_matrix6 M_star;    /* @24  6x6，行主序 */
+} gebt_mass_element;
+
+/* 轴向弹簧，v1.1 描述符（带版本头）。48 B：gebt_model_add_spring_element(h, desc)。
+   力 = k*(l0/l - 1)*(x1 - x0 + u1 - u0)；node0 == node1 在 finalize 报 -1。 */
+typedef struct {
+    gebt_header h;              /* @0  struct_size = 48，abi_version = GEBT_ABI_VERSION */
+    size_t      node0;          /* @16 */
+    size_t      node1;          /* @24 */
+    double      stiffness;      /* @32 */
+    double      undeformed_length; /* @40 */
+} gebt_spring_element;
+
+/* 约束：api::ConstraintInput（inputs.hpp:296-348）。160 B（v1.1）；与其他描述符一样带版本头。
+   kind：0=Fixed 1=Prescribed 2=RigidJoint 3=RevoluteJoint 4=RotationControl。 */
+typedef struct {
+    gebt_header h;            /* @0   struct_size = 160，abi_version = GEBT_ABI_VERSION */
+    size_t    kind;            /* @16  0=Fixed 1=Prescribed 2=RigidJoint 3=RevoluteJoint 4=RotationControl */
     size_t    derive_offset;   /* @24  1=由参考几何推 X0（默认），0=用 offset */
     size_t    node_a;          /* @32  Fixed/Prescribed 的节点；joint 的 base */
     size_t    node_b;          /* @40  joint 的 target，否则忽略 */
@@ -135,12 +158,15 @@ typedef struct {
     gebt_vec3 axis;            /* @72  基节点参考系，无需归一 */
     gebt_vec3 prescribed_u;    /* @96  Prescribed：强制相对位移 */
     double    prescribed_q[4]; /* @120 Prescribed：强制相对转动，w 首 */
+    double    control;         /* @152 v1.1 RotationControl：初始控制角(rad)，
+                                  运行期用 gebt_system_set_constraint_control 更新；
+                                  kind 0..3 忽略 */
 } gebt_constraint;
 ```
 
-**对齐/填充。** 全部成员是 `double`/`size_t`/指针，最大对齐 8，`sizeof` 均为 8 的倍数，故数组 stride == sizeof，无内部填充；`offsetof` 见每行注释。因为整型统一是 `size_t`，这些数字就是 **64 位平台**的数字（v1 唯一支持的平台）；`_Static_assert(sizeof(size_t) == 8, ...)` 在 32 位平台上会直接编译失败。`double m[6][6]` 与 `std::array<std::array<double,6>,6>` 同布局（288 B），`gebt_matrix6` 与 `api::Matrix6` 可 memcpy。`gebt_node_input` → core `Node`（`model.hpp:17-25`）的映射：`x0[0:3]→x0`、`x0[3:7]→q0`、`u0[0:3]→u0`、`u0[3:7]→qu0`、`v0/vd0/s` 同名。版本规则：`struct_size` 由调用方填，库校验 `>= 已知最小值` 且 `abi_version == GEBT_ABI_VERSION`；字段只追加不重用，新增字段只能加在尾部。**描述符**（`gebt_section`/`gebt_beam_input`/`gebt_params`/`gebt_step_result`/`gebt_constraint`）带版本头；按节点批量传的记录（`gebt_node_input`/`gebt_node_data`/`gebt_node_loads`）不带版本头：要改布局就新增结构体 + 新函数名，绝不原地改旧函数。
+**对齐/填充。** 全部成员是 `double`/`size_t`/指针，最大对齐 8，`sizeof` 均为 8 的倍数，故数组 stride == sizeof，无内部填充；`offsetof` 见每行注释。因为整型统一是 `size_t`，这些数字就是 **64 位平台**的数字（v1 唯一支持的平台）；`_Static_assert(sizeof(size_t) == 8, ...)` 在 32 位平台上会直接编译失败。独立节点走 `gebt_model_add_node` 时同一 `gebt_node_input` 映射到 core `Node`：`x0[0:3]→x0`、`x0[3:7]→q0`、`u0[0:3]→u0`、`u0[3:7]→qu0`、`v0/vd0` 同名，`s` 不写入（独立节点无参数位置）。`double m[6][6]` 与 `std::array<std::array<double,6>,6>` 同布局（288 B），`gebt_matrix6` 与 `api::Matrix6` 可 memcpy。版本规则：`struct_size` 由调用方填，库校验 `>= 已知最小值` 且 `abi_version == GEBT_ABI_VERSION`；字段只追加不重用，新增字段只能加在尾部。**描述符**（`gebt_section`/`gebt_beam_input`/`gebt_params`/`gebt_step_result`/`gebt_constraint`/`gebt_mass_element`/`gebt_spring_element`）带版本头；按节点批量传的记录（`gebt_node_input`/`gebt_node_data`/`gebt_node_loads`）不带版本头：要改布局就新增结构体 + 新函数名，绝不原地改旧函数。v1.1 只追加尾部字段/结构/函数；v1.0 调用方（`struct_size` 352/152、`abi_version` 0x00010000）被每个入口以 `-1` 拒绝。
 
-**v1 实测尺寸/对齐（64 位，`_Static_assert`/`static_assert` 钉死）。**
+**v1.1 实测尺寸/对齐（64 位，`_Static_assert`/`static_assert` 钉死）。**
 
 | 类型 | `sizeof` | 对齐 | 关键 `offsetof` |
 |---|---|---|---|
@@ -150,10 +176,12 @@ typedef struct {
 | `gebt_node_data` | 264 | 8 | `id`@0, `position`@8, `displacement`@64, `velocity`@120, `acceleration`@168, `loads`@216 |
 | `gebt_node_loads` | 48 | 8 | `loads`@0 |
 | `gebt_section` | 600 | 8 | `h`@0, `s`@16, `mass`@24, `stiffness`@312 |
-| `gebt_beam_input` | 352 | 8 | `h`@0, `element_order`@16, `quadrature_rule`@24, `quadrature_style`@32, `section_refinement`@40, `mu`@48, `root_kind`@96, `root_u`@104, `root_position`@160, `root_velocity`@216, `root_acceleration`@264, `ref_s`@312, `ref_pts`@320, `n_ref`@328, `sections`@336, `n_sections`@344 |
+| `gebt_beam_input` | 360 | 8 | `h`@0, `element_order`@16, `quadrature_rule`@24, `quadrature_style`@32, `section_refinement`@40, `mu`@48, `root_kind`@96, `root_u`@104, `root_position`@160, `root_velocity`@216, `root_acceleration`@264, `ref_s`@312, `ref_pts`@320, `n_ref`@328, `sections`@336, `n_sections`@344, `root_velocity_sets_acceleration`@352 |
 | `gebt_params` | 96 | 8 | `h`@0, `dynamic`@16, `dt`@24, `rho_inf`@32, `atol`@40, `rtol`@48, `max_iter`@56, `static_load_retries`@64, `gravity`@72 |
 | `gebt_step_result` | 80 | 8 | `h`@0, `converged`@16, `linear_solve_failed`@24, `iterations`@32, `solve_attempts`@40, `load_factor`@48, `err_buf`@56, `err_cap`@64, `err_len`@72 |
-| `gebt_constraint` | 152 | 8 | `h`@0, `kind`@16, `derive_offset`@24, `node_a`@32, `node_b`@40, `offset`@48, `axis`@72, `prescribed_u`@96, `prescribed_q`@120 |
+| `gebt_constraint` | 160 | 8 | `h`@0, `kind`@16, `derive_offset`@24, `node_a`@32, `node_b`@40, `offset`@48, `axis`@72, `prescribed_u`@96, `prescribed_q`@120, `control`@152 |
+| `gebt_mass_element` | 312 | 8 | `h`@0, `node`@16, `M_star`@24 |
+| `gebt_spring_element` | 48 | 8 | `h`@0, `node0`@16, `node1`@24, `stiffness`@32, `undeformed_length`@40 |
 
 ## 读写与 numpy 映射规则
 

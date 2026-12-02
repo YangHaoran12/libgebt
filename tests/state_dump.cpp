@@ -14,9 +14,10 @@
 // -----------------
 // Every case below rebuilds the construction of its Python mirror in
 // bindings/python/tests/mirror_static.py / mirror_dynamic.py, using the same
-// element_order / section_refinement / sections / damping / root / loads / parameters, and the same
-// ghost-beam device for the joint cases (ABI v1 has no node-only body; the mirrors materialise
-// massless nodes as a zero-mass, zero-stiffness beam, and so does this file).  Only the final
+// element_order / section_refinement / sections / damping / root / loads / parameters, the same
+// standalone nodes for the v1.1 mass/spring/rotation-control cases, and the same ghost-beam device
+// for the three joint cases that predate ABI v1.1 (both ends materialise those massless nodes as a
+// zero-mass, zero-stiffness beam, so the two models stay structurally identical).  Only the final
 // displacement rows are printed, in the node order the mirror reports.
 //
 // STATE CONVENTION
@@ -48,6 +49,7 @@ using gebt::api::BeamInterface;
 using gebt::api::ConstraintInput;
 using gebt::api::InterfaceBuilder;
 using gebt::api::Matrix6;
+using gebt::api::NodeInput;
 using gebt::api::Pose;
 using gebt::api::QuadratureRule;
 using gebt::api::QuadratureStyle;
@@ -161,6 +163,26 @@ const Matrix6 kRevoluteStiffness{{
     {0., 0., 0., 0., 0., 1e3},
 }};
 
+// mirror_dynamic.POINT_MASS_IDENTITY: m = 1, J = diag(1, 1, 1) (tests/xval_mass_force.cpp:27-33
+// and tests/xval_spring_mass.cpp:36-40).
+const Matrix6 kPointMassIdentity = kIdentity6;
+
+// mirror_dynamic.PRECESSION_MASS: m = 1, J = diag(1, 1, 0.5) (tests/xval_precession.cpp:33-37).
+const Matrix6 kPrecessionMass{{
+    {1.0, 0., 0., 0., 0., 0.},
+    {0., 1.0, 0., 0., 0., 0.},
+    {0., 0., 1.0, 0., 0., 0.},
+    {0., 0., 0., 1.0, 0., 0.},
+    {0., 0., 0., 0., 1.0, 0.},
+    {0., 0., 0., 0., 0., 0.5},
+}};
+
+// mirror_dynamic.SPRING_STIFFNESS / SPRING_UNDEFORMED_LENGTH / SPRING_DT.
+constexpr double kSpringStiffness = 10.0;
+constexpr double kSpringUndeformedLength = 0.0;
+constexpr int kSpringSteps = 1000;
+constexpr double kSpringMassX = 2.0;
+
 // mirror_static.ROLLUP_TIP_MOMENT: My = -2*pi*E*I/L rolls the beam into a full circle.
 const double kRollupTipMoment = -2.0 * kPi * 86.9e3 / 10.0;
 
@@ -261,6 +283,9 @@ struct BeamOptions {
     bool fixed_root{false};
     bool has_root_velocity{false};
     Vector6 root_velocity{0., 0., 0., 0., 0., 0.};
+    // ABI v1.1 velocity-only initial state (RootInput::velocity_sets_acceleration): false drops
+    // the centripetal omega x (omega x r) term from the nodal initial acceleration.
+    bool root_velocity_sets_acceleration{true};
 };
 
 std::size_t AddBeamBody(InterfaceBuilder& builder, const BeamOptions& options) {
@@ -276,7 +301,7 @@ std::size_t AddBeamBody(InterfaceBuilder& builder, const BeamOptions& options) {
         beam.FreeRoot();
     }
     if (options.has_root_velocity) {
-        beam.SetRootVelocity(options.root_velocity);
+        beam.SetRootVelocity(options.root_velocity, options.root_velocity_sets_acceleration);
     }
     for (const RefAxisPointInput& point : options.ref_axis) {
         beam.AddRefAxisPoint(point.s, point.position);
@@ -286,9 +311,10 @@ std::size_t AddBeamBody(InterfaceBuilder& builder, const BeamOptions& options) {
     return builder.BeamCount() - 1;
 }
 
-// mirror_dynamic._add_ghost_nodes: ABI v1 has no node-only body, so a standalone node is a beam
-// whose mass AND stiffness are zero.  It contributes no force, energy or inertia; only its two node
-// ids matter.
+// mirror_dynamic._add_ghost_nodes: the pre-v1.1 device for the three joint cases that use it (the
+// mirror builds the same thing, so both models stay structurally identical).  A standalone node is
+// represented as a beam whose mass AND stiffness are zero: it contributes no force, energy or
+// inertia, and only its two node ids matter.  v1.1 models should use InterfaceBuilder::AddNode.
 std::size_t AddGhostBody(InterfaceBuilder& builder) {
     BeamOptions ghost;
     ghost.element_order = 1;
@@ -509,6 +535,8 @@ Dump RunRotatingBeam() {
     data.ref_axis = StraightAxisX(10.0, kHubSize);
     data.has_root_velocity = true;
     data.root_velocity = Vector6{0., 0., 0., 0., 0., kOmega};  // v = omega x r about the origin
+    // The C++ fixture sets the nodal velocities only (vd0 = 0): the golden's first step needs it.
+    data.root_velocity_sets_acceleration = false;
     const std::size_t body = AddBeamBody(builder, data);
 
     BeamInterface beam = builder.Build();
@@ -537,16 +565,15 @@ Dump RunMassless() {
     data.ref_axis = StraightAxisX(10.0, kHubSize);
     data.has_root_velocity = true;
     data.root_velocity = Vector6{0., 0., 0., 0., 0., kOmega};
+    data.root_velocity_sets_acceleration = false;
     const std::size_t body = AddBeamBody(builder, data);
-    const std::size_t ghost = AddGhostBody(builder);
+    // v1.1 standalone node: the massless hub is a node of its own, not a ghost beam.
+    const std::size_t hub = builder.AddNode(NodeInput{});
 
     BeamInterface beam = builder.Build();
-    const std::size_t hub = beam.RootNode(ghost);
-    const std::size_t dummy = hub + 1;
     beam.AddConstraint(ConstraintInput::RigidJoint(hub, beam.RootNode(body)));
     const std::size_t prescribed = beam.AddConstraint(ConstraintInput::Prescribed(
         hub, Pose{0., 0., 0., 1., 0., 0., 0.}));
-    beam.AddConstraint(ConstraintInput::Fixed(dummy));
 
     std::vector<std::size_t> node_order;
     AppendBodyNodes(beam, body, node_order);
@@ -560,6 +587,159 @@ Dump RunMassless() {
         RequireStep(beam, "xval_massless");
     }
     return {"xval_massless", kSteps, kTimeStep, ReadStates(beam, node_order)};
+}
+
+// ---------------------------------------------------------------------------------------------
+// v1.1 cases: standalone nodes, point masses, springs and RotationControl
+// ---------------------------------------------------------------------------------------------
+Dump RunRotationControl() {
+    constexpr int kSteps = 10;  // xval/golden/rotating_beam_rotation_control.tsv
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(kTimeStep, 0.9, 1e-5, 1e-3, 5));
+
+    BeamOptions data;
+    data.element_order = 5;
+    data.section_refinement = 6;
+    data.mass = kRotatingMass;
+    data.stiffness = kCompositeStiffness;
+    data.ref_axis = StraightAxisX(10.0, kHubSize);
+    const std::size_t body = AddBeamBody(builder, data);
+    const std::size_t hub = builder.AddNode(NodeInput{});
+
+    BeamInterface beam = builder.Build();
+    const std::size_t control = beam.AddConstraint(
+        ConstraintInput::RotationControl(hub, beam.RootNode(body), Vector3{1., 0., 0.}));
+    beam.AddConstraint(ConstraintInput::Fixed(hub));
+    for (int step_index = 1; step_index <= kSteps; ++step_index) {
+        beam.SetConstraintControl(
+            control, kTimeStep * static_cast<double>(step_index) * kPi / 2.0);
+        RequireStep(beam, "xval_rotation_control");
+    }
+    std::vector<std::size_t> node_order;
+    AppendBodyNodes(beam, body, node_order);
+    node_order.push_back(hub);
+    return {"xval_rotation_control", kSteps, kTimeStep, ReadStates(beam, node_order)};
+}
+
+Dump RunCompoundRotation() {
+    constexpr int kSteps = 100;  // xval/golden/rotating_beam_compound_rotation.tsv
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(kTimeStep, 0.9, 1e-5, 1e-3, 5));
+
+    BeamOptions data;
+    data.element_order = 5;
+    data.section_refinement = 6;
+    data.mass = kRotatingMass;
+    data.stiffness = kCompositeStiffness;
+    data.ref_axis = StraightAxisX(10.0, kHubSize);
+    const std::size_t body = AddBeamBody(builder, data);
+    const std::size_t hub = builder.AddNode(NodeInput{});
+
+    BeamInterface beam = builder.Build();
+    const std::size_t control = beam.AddConstraint(
+        ConstraintInput::RotationControl(hub, beam.RootNode(body), Vector3{1., 0., 0.}));
+    const std::size_t prescribed = beam.AddConstraint(ConstraintInput::Prescribed(
+        hub, Pose{0., 0., 0., 1., 0., 0., 0.}));
+    for (int step_index = 1; step_index <= kSteps; ++step_index) {
+        const double t = kTimeStep * static_cast<double>(step_index);
+        const double pitch = t * kPi / 2.0;
+        const double azimuth = 0.5 * t * kPi / 2.0;
+        beam.SetConstraintControl(control, pitch);
+        const Pose command{0.0, 0.0, 0.0, std::cos(0.5 * azimuth), 0.0, 0.0,
+                           std::sin(0.5 * azimuth)};
+        beam.SetConstraintDisplacement(prescribed, command);
+        RequireStep(beam, "xval_compound_rotation");
+    }
+    std::vector<std::size_t> node_order;
+    AppendBodyNodes(beam, body, node_order);
+    node_order.push_back(hub);
+    return {"xval_compound_rotation", kSteps, kTimeStep, ReadStates(beam, node_order)};
+}
+
+Dump RunMassForce() {
+    constexpr int kSteps = 1000;  // xval/golden/mass_external_force.tsv
+    constexpr double kDt = 1e-3;
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(kDt, 0.0, 1e-5, 1e-3, 5));
+    const std::size_t node = builder.AddNode(NodeInput{});
+    builder.AddMassElement(node, kPointMassIdentity);
+
+    BeamInterface beam = builder.Build();
+    beam.SetNodeLoad(node, Vector6{5., 0., 0., 0., 3., 0.});
+    for (int step = 0; step < kSteps; ++step) RequireStep(beam, "xval_mass_force");
+    return {"xval_mass_force", kSteps, kDt, ReadStates(beam, {node})};
+}
+
+Dump RunPrecession() {
+    constexpr int kSteps = 500;  // xval/golden/precession.tsv
+    constexpr double kDt = 0.01;
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(kDt, 1.0, 1e-5, 1e-3, 6));
+
+    NodeInput input;
+    input.v0 = Vector6{0., 0., 0., 0.5, 0.5, 1.0};
+    const std::size_t node = builder.AddNode(input);
+    builder.AddMassElement(node, kPrecessionMass);
+
+    BeamInterface beam = builder.Build();
+    for (int step = 0; step < kSteps; ++step) RequireStep(beam, "xval_precession");
+    return {"xval_precession", kSteps, kDt, ReadStates(beam, {node})};
+}
+
+Dump RunSpringMass() {
+    constexpr int kSteps = kSpringSteps;  // xval/golden/spring_mass.tsv
+    const double period = 2.0 * kPi * std::sqrt(1.0 / kSpringStiffness);
+    const double dt = period / static_cast<double>(kSteps);
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(dt, 0.0, 1e-5, 1e-3, 6));
+
+    NodeInput fixed_input;
+    fixed_input.x0 = Pose{0., 0., 0., 1., 0., 0., 0.};
+    const std::size_t fixed = builder.AddNode(fixed_input);
+    NodeInput mass_input;
+    mass_input.x0 = Pose{kSpringMassX, 0., 0., 1., 0., 0., 0.};
+    const std::size_t mass = builder.AddNode(mass_input);
+    builder.AddMassElement(mass, kPointMassIdentity);
+    builder.AddSpringElement(fixed, mass, kSpringStiffness, kSpringUndeformedLength);
+
+    BeamInterface beam = builder.Build();
+    beam.AddConstraint(ConstraintInput::Fixed(fixed));
+    for (int step = 0; step < kSteps; ++step) RequireStep(beam, "xval_spring_mass");
+    return {"xval_spring_mass", kSteps, dt, ReadStates(beam, {fixed, mass})};
+}
+
+Dump RunRevoluteJointXval() {
+    constexpr int kSteps = 5;  // xval/golden/rotating_beam_revolute_joint.tsv
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(kTimeStep, 0.9, 1e-5, 1e-3, 5));
+
+    BeamOptions data;
+    data.element_order = 5;
+    data.section_refinement = 6;
+    data.mass = kRotatingMass;
+    data.stiffness = kCompositeStiffness;
+    data.ref_axis = StraightAxisX(10.0, kHubSize);
+    data.has_root_velocity = true;
+    data.root_velocity = Vector6{0., 0., 0., 0., 0., kOmega};
+    data.root_velocity_sets_acceleration = false;
+    const std::size_t body = AddBeamBody(builder, data);
+    const std::size_t hub = builder.AddNode(NodeInput{});
+    NodeInput ground_input;
+    ground_input.x0 = Pose{0., 0., -1., 1., 0., 0., 0.};
+    const std::size_t ground = builder.AddNode(ground_input);
+
+    BeamInterface beam = builder.Build();
+    beam.AddConstraint(ConstraintInput::Fixed(ground));
+    // Zero axis on purpose: the normalised-offset fallback (+z) is what the golden pins down.
+    beam.AddConstraint(ConstraintInput::RevoluteJoint(ground, hub, Vector3{0., 0., 0.}));
+    beam.AddConstraint(ConstraintInput::RigidJoint(hub, beam.RootNode(body)));
+    for (int step = 0; step < kSteps; ++step) RequireStep(beam, "xval_revolute_joint");
+
+    std::vector<std::size_t> node_order;
+    AppendBodyNodes(beam, body, node_order);
+    node_order.push_back(hub);
+    node_order.push_back(ground);
+    return {"xval_revolute_joint", kSteps, kTimeStep, ReadStates(beam, node_order)};
 }
 
 Dump RunTwoBeamJoint() {
@@ -709,6 +889,12 @@ const CaseEntry kCases[] = {
     {"xval_dynamic_composite", RunDynamicComposite},
     {"xval_rotating_beam", RunRotatingBeam},
     {"xval_massless", RunMassless},
+    {"xval_rotation_control", RunRotationControl},
+    {"xval_compound_rotation", RunCompoundRotation},
+    {"xval_mass_force", RunMassForce},
+    {"xval_precession", RunPrecession},
+    {"xval_spring_mass", RunSpringMass},
+    {"xval_revolute_joint", RunRevoluteJointXval},
     {"two_beam_joint", RunTwoBeamJoint},
     {"bearing_chain", RunBearingChain},
     {"hub_multi_blade", RunHubMultiBlade},

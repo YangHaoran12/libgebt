@@ -158,6 +158,7 @@ struct StraightBeam {
         desc.section_refinement = order;
         desc.root_kind = root_kind;
         desc.root_position = position;
+        desc.root_velocity_sets_acceleration = 1u;  // v1.1: keep the v1.0 rigid-body field
         desc.ref_s = ref_s;
         desc.ref_pts = ref_pts;
         desc.n_ref = 2;
@@ -241,6 +242,7 @@ gebt_status MakeSingleBeamModel(const gebt_params& params, size_t order, size_t 
 void TestVersionAndLayout() {
     Section("version and frozen layout");
     CHECK(gebt_abi_version() == GEBT_ABI_VERSION);
+    CHECK(GEBT_ABI_VERSION == 0x00010001u);
     CHECK(sizeof(gebt_header) == 16);
     CHECK(sizeof(gebt_vec3) == 24);
     CHECK(sizeof(gebt_vec6) == 48);
@@ -250,16 +252,24 @@ void TestVersionAndLayout() {
     CHECK(sizeof(gebt_node_data) == 264);
     CHECK(sizeof(gebt_node_loads) == 48);
     CHECK(sizeof(gebt_section) == 600);
-    CHECK(sizeof(gebt_constraint) == 152);
+    CHECK(sizeof(gebt_constraint) == 160);
+    CHECK(sizeof(gebt_mass_element) == 312);
+    CHECK(sizeof(gebt_spring_element) == 48);
     CHECK(sizeof(gebt_params) == 96);
-    CHECK(sizeof(gebt_beam_input) == 352);
+    CHECK(sizeof(gebt_beam_input) == 360);
     CHECK(sizeof(gebt_step_result) == 80);
     CHECK(offsetof(gebt_node_data, id) == 0);
     CHECK(offsetof(gebt_node_data, loads) == 216);
     CHECK(offsetof(gebt_beam_input, root_u) == 104);
     CHECK(offsetof(gebt_beam_input, sections) == 336);
+    CHECK(offsetof(gebt_beam_input, root_velocity_sets_acceleration) == 352);
     CHECK(offsetof(gebt_section, stiffness) == 312);
     CHECK(offsetof(gebt_constraint, prescribed_q) == 120);
+    CHECK(offsetof(gebt_constraint, control) == 152);
+    CHECK(offsetof(gebt_mass_element, node) == 16);
+    CHECK(offsetof(gebt_mass_element, M_star) == 24);
+    CHECK(offsetof(gebt_spring_element, node0) == 16);
+    CHECK(offsetof(gebt_spring_element, undeformed_length) == 40);
     gebt_matrix6 matrix{};
     matrix.m[1][2] = 42.;
     CHECK(gebt_matrix6_at(&matrix, 1, 2) == 42.);  // row major, m[row][col]
@@ -377,10 +387,28 @@ void TestErrorCodesAndFreeze() {
         size_t body = 0;
         CHECK(gebt_model_add_beam(model.handle, &beam.desc, &body) == GEBT_INVALID_ARGUMENT);
     }
+    // v1.1 rejects a v1.0 caller instead of mis-reading its smaller descriptor: both the ABI
+    // version and struct_size are validated (v1 was never released, so this is the whole migration
+    // story -- rebuild against the v1.1 header).
+    {
+        StraightBeam beam(10., 4, 1, IdentityPose());
+        beam.desc.h.abi_version = 0x00010000u;
+        size_t body = 0;
+        CHECK(gebt_model_add_beam(model.handle, &beam.desc, &body) == GEBT_INVALID_ARGUMENT);
+        CHECK(std::strstr(ModelError(model.handle).c_str(), "abi_version") != nullptr);
+    }
+    {
+        StraightBeam beam(10., 4, 1, IdentityPose());
+        beam.desc.h.struct_size = 352;  // the v1.0 gebt_beam_input size
+        size_t body = 0;
+        CHECK(gebt_model_add_beam(model.handle, &beam.desc, &body) == GEBT_INVALID_ARGUMENT);
+        CHECK(std::strstr(ModelError(model.handle).c_str(), "struct_size") != nullptr);
+    }
     {
         gebt_constraint constraint{};
         constraint.h.struct_size = sizeof constraint;
         constraint.h.abi_version = GEBT_ABI_VERSION;
+        constraint.control = 0.;  // v1.1: ignored for kinds 0..3
         constraint.kind = 9u;
         size_t id = 0;
         CHECK(gebt_model_add_constraint(model.handle, &constraint, &id) == GEBT_INVALID_ARGUMENT);
@@ -404,6 +432,7 @@ void TestErrorCodesAndFreeze() {
         gebt_constraint constraint{};
         constraint.h.struct_size = sizeof constraint;
         constraint.h.abi_version = GEBT_ABI_VERSION;
+        constraint.control = 0.;  // v1.1: ignored for kinds 0..3
         constraint.kind = 0u;  // Fixed
         constraint.node_a = 999u;
         constraint.derive_offset = 1u;
@@ -449,6 +478,7 @@ void TestErrorCodesAndFreeze() {
         gebt_constraint constraint{};
         constraint.h.struct_size = sizeof constraint;
         constraint.h.abi_version = GEBT_ABI_VERSION;
+        constraint.control = 0.;  // v1.1: ignored for kinds 0..3
         constraint.kind = 0u;
         constraint.node_a = 0u;
         size_t id = 0;
@@ -791,6 +821,7 @@ void TestFourConstraintKinds() {
         gebt_constraint constraint{};
         constraint.h.struct_size = sizeof constraint;
         constraint.h.abi_version = GEBT_ABI_VERSION;
+        constraint.control = 0.;  // v1.1: ignored for kinds 0..3
         constraint.kind = 1u;  // Prescribed
         constraint.derive_offset = 1u;
         constraint.node_a = 5u;
@@ -803,6 +834,7 @@ void TestFourConstraintKinds() {
         gebt_constraint constraint{};
         constraint.h.struct_size = sizeof constraint;
         constraint.h.abi_version = GEBT_ABI_VERSION;
+        constraint.control = 0.;  // v1.1: ignored for kinds 0..3
         constraint.kind = 3u;
         constraint.derive_offset = 1u;
         constraint.node_a = 4u;
@@ -819,6 +851,7 @@ void TestFourConstraintKinds() {
         gebt_constraint constraint{};
         constraint.h.struct_size = sizeof constraint;
         constraint.h.abi_version = GEBT_ABI_VERSION;
+        constraint.control = 0.;  // v1.1: ignored for kinds 0..3
         constraint.kind = 2u;
         constraint.derive_offset = 1u;
         constraint.node_a = 9u;

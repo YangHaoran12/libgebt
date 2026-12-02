@@ -34,6 +34,11 @@ Vec6 ToVec6(const Vector6& v);
 Vector6 ToVector6(const Vec6& v);
 Mat6 ToMat6(const Matrix6& m);
 
+// Standalone node input -> core Node. x0/u0 are split into the translation and the (normalised)
+// quaternion; v0/vd0 are stored verbatim. `s` stays 0: a standalone node belongs to no element, so
+// it has no parametric location (model/model.hpp:24 documents `s` as "inside its element").
+Node MakeStandaloneNode(const NodeInput& input);
+
 //------------------------------------------------------------------------------
 // Validation. Throws std::invalid_argument (the api/types.hpp error policy) for input that cannot
 // be built: too few keypoints, out-of-range or unsorted locations, no sections, element_order 0,
@@ -84,6 +89,11 @@ SectionQuadrature BuildSectionsAndQuadrature(const BeamInput& input);
 //   3. set each node's initial velocity/acceleration as a rigid body turning about that point
 // The translation happens BEFORE the rotation, so the keypoints may be given in the beam's own
 // frame -- the same order kynema uses (beam.cpp:170-186).
+//
+// Step 3 has two modes, selected by RootInput::velocity_sets_acceleration (see inputs.hpp):
+//   true  -> vd0 = acceleration + alpha x r + omega x (omega x r)   (v1.0 behaviour, default)
+//   false -> vd0 = acceleration + alpha x r                         (no centripetal term)
+// with r = (node.x0 + node.u0) - root_location in both modes, and v0 unchanged.
 //------------------------------------------------------------------------------
 void PositionBodyInSpace(const RootInput& root, std::vector<Node>& nodes);
 

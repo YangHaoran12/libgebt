@@ -95,8 +95,9 @@ BeamBuilder& BeamBuilder::SetRootPosition(const Pose& position) {
     return *this;
 }
 
-BeamBuilder& BeamBuilder::SetRootVelocity(const Vector6& velocity) {
+BeamBuilder& BeamBuilder::SetRootVelocity(const Vector6& velocity, bool sets_acceleration) {
     input_.root.velocity = velocity;
+    input_.root.velocity_sets_acceleration = sets_acceleration;
     return *this;
 }
 
@@ -206,5 +207,30 @@ BeamBuilder& InterfaceBuilder::Beam(std::size_t body) {
 }
 
 std::size_t InterfaceBuilder::BeamCount() const noexcept { return beams_.size(); }
+
+//------------------------------------------------------------------------------
+// InterfaceBuilder: standalone nodes and elements
+//------------------------------------------------------------------------------
+// The id returned to the caller is the FINAL global id: Build() creates the standalone nodes first,
+// in this order, so the n-th AddNode call always becomes node n no matter when the beams were
+// configured. Storing the NodeInput (POD) keeps this header Eigen-free.
+std::size_t InterfaceBuilder::AddNode(const NodeInput& node) {
+    nodes_.push_back(node);
+    return nodes_.size() - 1;
+}
+
+std::size_t InterfaceBuilder::NodeCount() const noexcept { return nodes_.size(); }
+
+InterfaceBuilder& InterfaceBuilder::AddMassElement(std::size_t node, const Matrix6& M_star) {
+    mass_elements_.push_back(MassElementSpec{node, M_star});
+    return *this;
+}
+
+InterfaceBuilder& InterfaceBuilder::AddSpringElement(std::size_t node0, std::size_t node1,
+                                                     double stiffness,
+                                                     double undeformed_length) {
+    spring_elements_.push_back(SpringElementSpec{node0, node1, stiffness, undeformed_length});
+    return *this;
+}
 
 }  // namespace gebt::api

@@ -1,7 +1,9 @@
 #ifndef GEBT_GEBT_C_H
 #define GEBT_GEBT_C_H
 /* =============================================================================================
- * libgebt C ABI -- version 1 (beams + Fixed/Prescribed/RigidJoint/RevoluteJoint constraints)
+ * libgebt C ABI -- version 1.1
+ *   beams, standalone nodes, point masses, springs,
+ *   Fixed / Prescribed / RigidJoint / RevoluteJoint / RotationControl constraints
  * =============================================================================================
  *
  * This header is the ONLY C surface of libgebt. It is a thin, exception-free shell over the C++
@@ -121,15 +123,27 @@
  * ---------------------------------------------------------------------------------------------
  * VERSIONING / LAYOUT FREEZE
  * ---------------------------------------------------------------------------------------------
- *   GEBT_ABI_VERSION 0x00010000. Descriptor structs start with gebt_header {struct_size,
+ *   GEBT_ABI_VERSION 0x00010001 (ABI v1.1). Descriptor structs start with gebt_header {struct_size,
  *   abi_version}; the CALLER fills both fields with sizeof and GEBT_ABI_VERSION. The library
  *   rejects a descriptor whose abi_version differs or whose struct_size is smaller than the
- *   version-1 size. New fields may only be appended at the tail.
+ *   current version's size. New fields may only be appended at the tail.
+ *
+ *   v1.1 APPENDS to v1.0, it does not renumber anything: gebt_beam_input gains
+ *   `root_velocity_sets_acceleration` at offset 352 (352 -> 360 B) and gebt_constraint gains
+ *   `control` at offset 152 (152 -> 160 B); two descriptors (gebt_mass_element, gebt_spring_element)
+ *   and four entry points are added. The bulk record type gebt_node_input (216 B), which v1.0
+ *   declared but no entry point consumed, is now the input of gebt_model_add_node().
+ *
+ *   A v1.0 caller must be rebuilt against this header: its descriptor structs are smaller and it
+ *   reports abi_version 0x00010000, which every gebt_*_add_* / gebt_model_set_* / gebt_system_step
+ *   entry point rejects with GEBT_INVALID_ARGUMENT. ABI v1 was never released, so there is no
+ *   compatibility burden to carry.
  *
  *   Bulk record types (gebt_node_input / gebt_node_data / gebt_node_loads) carry NO version
  *   header: their layout is frozen for ABI v1; extending them means a new struct plus a new
- *   function name, never an in-place change. The single-constraint descriptor (gebt_constraint)
- *   DOES carry a gebt_header, like the other descriptors.
+ *   function name, never an in-place change. Every descriptor (gebt_section, gebt_beam_input,
+ *   gebt_constraint, gebt_mass_element, gebt_spring_element, gebt_params, gebt_step_result)
+ *   carries a gebt_header.
  *
  *   All structures below are 8-byte aligned with no implicit padding. Every integer field is
  *   size_t and v1 requires a 64-bit host, so the sizes are unconditional (they do not depend on
@@ -146,7 +160,7 @@ extern "C" {
  * ABI version and status codes
  * ------------------------------------------------------------------------------------------- */
 
-#define GEBT_ABI_VERSION 0x00010000u
+#define GEBT_ABI_VERSION 0x00010001u
 
 /** Return the ABI version this library was compiled against: always GEBT_ABI_VERSION. */
 size_t gebt_abi_version(void);
@@ -218,18 +232,30 @@ static __inline double gebt_matrix6_at(const gebt_matrix6* matrix, int row, int 
 }
 
 /**
- * One node of a beam's initial displacement field. 216 B.
+ * One node of a beam's initial displacement field, and the input of gebt_model_add_node(). 216 B.
  *
- * v1 beam construction (gebt_beam_input) derives every node from the reference axis, so this
- * struct is not consumed by any v1 entry point; it is declared because it is part of the frozen
- * v1 layout and is the record a future explicit node-batch entry point will take.
+ * As a BEAM record (v1.0 layout) every node was derived from the reference axis, so this struct was
+ * declared but unconsumed. As the input of gebt_model_add_node() (v1.1) it describes one STANDALONE
+ * node -- a node belonging to no beam element -- with the motion stored verbatim, not derived from a
+ * rigid-body field:
+ *
+ *     x0    reference pose [x, y, z, qw, qx, qy, qz]  (geometry, not state)
+ *     u0    initial displacement + rotation relative to x0, w first
+ *     v0    initial velocity [vx, vy, vz, wx, wy, wz], global frame
+ *     vd0   initial acceleration [ax, ay, az, alpha_x, alpha_y, alpha_z], global frame
+ *     s     IGNORED by gebt_model_add_node(): a standalone node has no parametric location. It is
+ *           part of the frozen record only because it is meaningful for a beam node, where it is
+ *           the node's parametric position in [0, 1].
+ *
+ * A zero-initialised u0 is the identity rotation on input (see api::NodeInput); v0/vd0 are used as
+ * given. This record carries NO gebt_header: its layout is frozen (see VERSIONING above).
  */
 typedef struct {
     gebt_pose x0;    /**< @0   reference pose [x, y, z, qw, qx, qy, qz] (geometry, not state) */
     gebt_pose u0;    /**< @56  initial displacement + rotation, w first */
     double v0[6];    /**< @112 [vx, vy, vz, wx, wy, wz] */
     double vd0[6];   /**< @160 [ax, ay, az, alpha_x, alpha_y, alpha_z] */
-    double s;        /**< @208 parametric location in [0, 1] */
+    double s;        /**< @208 parametric location in [0, 1]; ignored by gebt_model_add_node */
 } gebt_node_input;
 
 /**
@@ -266,10 +292,10 @@ typedef struct {
 /**
  * One beam body. Describes the reference axis (sparse keypoints are fitted by the library), the
  * sections, the quadrature, stiffness-proportional damping and the root boundary condition.
- * 352 B.
+ * 360 B.
  */
 typedef struct {
-    gebt_header h;                /**< @0   struct_size = 352, abi_version = GEBT_ABI_VERSION */
+    gebt_header h;                /**< @0   struct_size = 360, abi_version = GEBT_ABI_VERSION */
 
     size_t element_order;         /**< @16  spectral order p -> p + 1 nodes; must be >= 1 */
 
@@ -287,7 +313,8 @@ typedef struct {
     gebt_pose root_position;      /**< @160 whole-beam placement: translate + rotate the fitted
                                        reference line; [x, y, z, qw, qx, qy, qz] */
     gebt_vec6 root_velocity;      /**< @216 initial root velocity [vx, vy, vz, wx, wy, wz] */
-    gebt_vec6 root_acceleration;  /**< @264 initial root acceleration [ax, ay, az, ax, ay, az] */
+    gebt_vec6 root_acceleration;  /**< @264 initial root acceleration
+                                       [ax, ay, az, alpha_x, alpha_y, alpha_z] */
 
     const double* ref_s;          /**< @312 n_ref parametric keypoint locations, non-decreasing,
                                        first 0, last 1 */
@@ -297,6 +324,25 @@ typedef struct {
     const gebt_section* sections; /**< @336 n_sections section descriptors, s strictly
                                        ascending */
     size_t n_sections;            /**< @344 number of sections; must be >= 1 */
+
+    /**
+     * @352 v1.1: how root_velocity translates into every node's INITIAL ACCELERATION.
+     *
+     *   0 (velocity-only)      v0 = root_velocity + w x r;  vd0 = root_acceleration + alpha x r
+     *                           (no centripetal term). With a zero root_acceleration the whole
+     *                           nodal acceleration starts at exactly zero.
+     *   nonzero (v1.0 field)    v0 = root_velocity + w x r;  vd0 = root_acceleration + alpha x r
+     *                           + w x (w x r)   -- the full rigid-body field
+     *
+     * r = node reference position minus the root position, w/alpha are the root angular
+     * velocity/acceleration from root_velocity/root_acceleration. The velocity field is the same in
+     * both modes; only the acceleration decomposition differs.
+     *
+     * The C record has no in-struct initialiser, so a zero-initialised gebt_beam_input selects
+     * velocity-only; a caller that wants the v1.0 acceleration field must set this field nonzero
+     * (this is exactly what the C++ facade's `true` default means).
+     */
+    size_t root_velocity_sets_acceleration;
 } gebt_beam_input;
 
 /**
@@ -342,10 +388,10 @@ typedef struct {
 } gebt_step_result;
 
 /**
- * One constraint. 152 B. Descriptor: carries the gebt_header like the other descriptors (the
+ * One constraint. 160 B. Descriptor: carries the gebt_header like the other descriptors (the
  * header is validated by gebt_model_add_constraint).
  *
- * kind 0 = Fixed, 1 = Prescribed, 2 = RigidJoint, 3 = RevoluteJoint.
+ * kind 0 = Fixed, 1 = Prescribed, 2 = RigidJoint, 3 = RevoluteJoint, 4 = RotationControl.
  *
  *   Fixed, Prescribed   use node_a only (node_b is ignored).
  *   RigidJoint          welds node_b onto node_a; the reference offset X0 is derived from the
@@ -353,12 +399,18 @@ typedef struct {
  *   RevoluteJoint       hinge between node_a and node_b about `axis`, expressed in the base
  *                       node's reference frame (need not be normalised); X0 is derived the same
  *                       way.
+ *   RotationControl     as RigidJoint (6 rows), but the relative rotation about `axis` is driven
+ *                       to `control` radians. The angle is an EXTERNAL input, not part of the
+ *                       saved state: update it between steps with
+ *                       gebt_system_set_constraint_control(). A zero axis is not rejected (the
+ *                       constraint normalises it when it evaluates the residual).
  *
  * All members are 8-byte aligned, so there is no padding.
  */
 typedef struct {
-    gebt_header h;             /**< @0    struct_size = 152, abi_version = GEBT_ABI_VERSION */
-    size_t kind;               /**< @16   0..3 */
+    gebt_header h;             /**< @0    struct_size = 160, abi_version = GEBT_ABI_VERSION */
+    size_t kind;               /**< @16   0..4 (Fixed / Prescribed / RigidJoint / RevoluteJoint /
+                                     RotationControl) */
     size_t derive_offset;      /**< @24   nonzero (default) = derive X0 from reference geometry,
                                     0 = use `offset` verbatim */
     size_t node_a;             /**< @32   Fixed/Prescribed node; joint base node */
@@ -367,7 +419,47 @@ typedef struct {
     gebt_vec3 axis;            /**< @72   hinge axis, base node reference frame */
     gebt_vec3 prescribed_u;    /**< @96   Prescribed: enforced relative displacement */
     double prescribed_q[4];    /**< @120  Prescribed: enforced relative rotation, [w, x, y, z] */
+    double control;            /**< @152  v1.1 RotationControl: commanded relative rotation about
+                                    `axis`, radians. The INITIAL value; drive it at run time with
+                                    gebt_system_set_constraint_control(). Ignored for kinds 0..3. */
 } gebt_constraint;
+
+/**
+ * One point mass / rigid body attached to a node. 312 B. v1.1 descriptor; the header is validated
+ * by gebt_model_add_mass_element().
+ *
+ * `M_star` is the 6x6 mass matrix in the MATERIAL frame, row major, in the same
+ * [axial, shear1, shear2, bend1, bend2, torsion] layout as gebt_section.mass. The solver rotates it
+ * into the inertial frame with the node's total orientation. The mass is M_star[0][0], the first
+ * moment is read out of rows/columns 3..5, and the 3x3 block 3..5 is the inertia.
+ *
+ * `node` may be a standalone node (gebt_model_add_node) or a beam node. Because beam nodes are only
+ * numbered once every beam has been added and the model is finalized, an out-of-range node is
+ * reported by gebt_model_finalize() (GEBT_OUT_OF_RANGE), not by the add call.
+ */
+typedef struct {
+    gebt_header h;        /**< @0  struct_size = 312, abi_version = GEBT_ABI_VERSION */
+    size_t node;          /**< @16 node the mass is attached to */
+    gebt_matrix6 M_star;  /**< @24 6x6 mass matrix, material frame, row major */
+} gebt_mass_element;
+
+/**
+ * One axial spring between two nodes. 48 B. v1.1 descriptor; the header is validated by
+ * gebt_model_add_spring_element().
+ *
+ * The spring acts on the translational dofs only; its force is
+ * k * (l0 / l - 1) * (x1 - x0 + u1 - u0) with l = |x1 - x0 + u1 - u0|, so `undeformed_length` is
+ * the natural length, not a slack. Node ids follow the same rule as gebt_mass_element: an
+ * out-of-range id, or node0 == node1 (a spring from a node to itself has no direction), is
+ * reported by gebt_model_finalize() (GEBT_OUT_OF_RANGE / GEBT_INVALID_ARGUMENT).
+ */
+typedef struct {
+    gebt_header h;                 /**< @0  struct_size = 48, abi_version = GEBT_ABI_VERSION */
+    size_t node0;                  /**< @16 first node */
+    size_t node1;                  /**< @24 second node */
+    double stiffness;              /**< @32 spring constant k */
+    double undeformed_length;      /**< @40 natural length l0 */
+} gebt_spring_element;
 
 /* ---------------------------------------------------------------------------------------------
  * Opaque handles
@@ -423,14 +515,56 @@ gebt_status gebt_model_add_beam(gebt_model* model, const gebt_beam_input* desc,
                                 size_t* body);
 
 /**
+ * Appends one STANDALONE node: a node that belongs to no beam element (v1.1).
+ *
+ * Numbering: standalone nodes come FIRST, in call order -- 0, 1, ... -- and every beam node follows
+ * in body order. The returned id is the node's FINAL global id, so it is safe to store immediately
+ * even though the beams may be added afterwards.
+ *
+ * The descriptor is a frozen bulk record (no gebt_header): x0, u0, v0 and vd0 are stored as given,
+ * unlike a beam root whose nodes inherit a rigid-body field. `s` is ignored (set it to 0).
+ *
+ * A model may consist of standalone nodes alone (for a mass/spring or constraint-only model).
+ *
+ * @param id receives the node's global id.
+ * @return GEBT_OK, GEBT_INVALID_ARGUMENT (NULL desc / id), GEBT_MODEL_FROZEN.
+ */
+gebt_status gebt_model_add_node(gebt_model* model, const gebt_node_input* desc, size_t* id);
+
+/**
+ * Appends one point mass / rigid body on an existing node (v1.1).
+ *
+ * The descriptor header is validated (struct_size = sizeof(gebt_mass_element) or larger,
+ * abi_version = GEBT_ABI_VERSION); M_star is row major, material frame.
+ *
+ * @return GEBT_OK, GEBT_INVALID_ARGUMENT (malformed header), GEBT_MODEL_FROZEN. A node id that does
+ *         not exist is reported by gebt_model_finalize() as GEBT_OUT_OF_RANGE, because beam nodes
+ *         are only numbered by the finalize pass.
+ */
+gebt_status gebt_model_add_mass_element(gebt_model* model, const gebt_mass_element* desc);
+
+/**
+ * Appends one axial spring between two existing nodes (v1.1).
+ *
+ * The descriptor header is validated like the mass element's.
+ *
+ * @return GEBT_OK, GEBT_INVALID_ARGUMENT (malformed header), GEBT_MODEL_FROZEN. An out-of-range
+ *         node is reported by gebt_model_finalize() as GEBT_OUT_OF_RANGE, and a spring from a node
+ *         to itself as GEBT_INVALID_ARGUMENT.
+ */
+gebt_status gebt_model_add_spring_element(gebt_model* model, const gebt_spring_element* desc);
+
+/**
  * Appends one constraint. Node ids refer to the full model numbering, which is only known after
  * all beams have been added, so out-of-range nodes are reported by gebt_model_finalize().
  *
  * The descriptor header is validated: h.struct_size = sizeof(gebt_constraint) and
- * h.abi_version = GEBT_ABI_VERSION are required.
+ * h.abi_version = GEBT_ABI_VERSION are required. kind 0..4 selects the constraint (unknown values
+ * are rejected with GEBT_INVALID_ARGUMENT); kind 4 (RotationControl) uses node_a, node_b, axis and
+ * control.
  *
  * @param id receives the model-level constraint index (0-based, in add order); this is the id
- *           accepted by gebt_system_set_prescribed().
+ *           accepted by gebt_system_set_prescribed() and gebt_system_set_constraint_control().
  * @return GEBT_OK, GEBT_INVALID_ARGUMENT (malformed descriptor: bad header or unknown kind),
  *         GEBT_MODEL_FROZEN.
  */
@@ -444,9 +578,10 @@ gebt_status gebt_model_add_constraint(gebt_model* model, const gebt_constraint* 
  * gebt_system_create() may be called any number of times. Calling it again is a no-op returning
  * GEBT_OK.
  *
- * @return GEBT_OK, GEBT_INVALID_ARGUMENT (any beam is self-inconsistent), GEBT_OUT_OF_RANGE (a
- *         constraint names a node that does not exist), GEBT_INVALID_STATE (no beam body),
- *         GEBT_OOM, GEBT_INTERNAL.
+ * @return GEBT_OK, GEBT_INVALID_ARGUMENT (any beam is self-inconsistent, a spring connects a node
+ *         to itself, or no beam body and no standalone node is configured), GEBT_OUT_OF_RANGE (a
+ *         constraint, mass element or spring names a node that does not exist), GEBT_INVALID_STATE
+ *         (empty model), GEBT_OOM, GEBT_INTERNAL.
  */
 gebt_status gebt_model_finalize(gebt_model* model);
 
@@ -549,6 +684,21 @@ gebt_status gebt_system_set_prescribed(gebt_system* system, size_t constraint,
                                        const gebt_pose* u);
 
 /**
+ * Updates a RotationControl constraint's commanded angle at run time (v1.1).
+ *
+ * The value is an EXTERNAL input, not part of the solver state: gebt_system_save()/restore() does
+ * NOT roll it back, and the next step obeys the last value written here. The core reads it through
+ * a pointer on every residual evaluation, so no model rebuild is involved.
+ *
+ * @param constraint model-level constraint id (the value returned by
+ *                   gebt_model_add_constraint) of a kind-4 constraint.
+ * @param value commanded relative rotation about the constraint's axis, RADIANS.
+ * @return GEBT_OK, GEBT_OUT_OF_RANGE (no such constraint, or it is not RotationControl).
+ */
+gebt_status gebt_system_set_constraint_control(gebt_system* system, size_t constraint,
+                                               double value);
+
+/**
  * Copies the constraint multipliers (constraint-row loads).
  *
  * Two-stage: call with buf == NULL / cap == 0 to query the row count in *n, then with a buffer of
@@ -609,15 +759,19 @@ _Static_assert(sizeof(gebt_node_input) == 216, "gebt_node_input must be 216 byte
 _Static_assert(sizeof(gebt_node_data) == 264, "gebt_node_data must be 264 bytes");
 _Static_assert(sizeof(gebt_node_loads) == 48, "gebt_node_loads must be 48 bytes");
 _Static_assert(sizeof(gebt_section) == 600, "gebt_section must be 600 bytes");
-_Static_assert(sizeof(gebt_constraint) == 152, "gebt_constraint must be 152 bytes");
+_Static_assert(sizeof(gebt_constraint) == 160, "gebt_constraint must be 160 bytes");
+_Static_assert(sizeof(gebt_mass_element) == 312, "gebt_mass_element must be 312 bytes");
+_Static_assert(sizeof(gebt_spring_element) == 48, "gebt_spring_element must be 48 bytes");
 _Static_assert(sizeof(gebt_params) == 96, "gebt_params must be 96 bytes");
-_Static_assert(sizeof(gebt_beam_input) == 352, "gebt_beam_input must be 352 bytes");
+_Static_assert(sizeof(gebt_beam_input) == 360, "gebt_beam_input must be 360 bytes");
 _Static_assert(sizeof(gebt_step_result) == 80, "gebt_step_result must be 80 bytes");
 
 _Static_assert(_Alignof(gebt_header) == 8, "gebt_header alignment");
 _Static_assert(_Alignof(gebt_vec3) == 8, "gebt_vec3 alignment");
 _Static_assert(_Alignof(gebt_node_data) == 8, "gebt_node_data alignment");
 _Static_assert(_Alignof(gebt_constraint) == 8, "gebt_constraint alignment");
+_Static_assert(_Alignof(gebt_mass_element) == 8, "gebt_mass_element alignment");
+_Static_assert(_Alignof(gebt_spring_element) == 8, "gebt_spring_element alignment");
 
 _Static_assert(offsetof(gebt_header, abi_version) == 8, "gebt_header.abi_version offset");
 _Static_assert(offsetof(gebt_node_input, x0) == 0, "gebt_node_input.x0 offset");
@@ -651,6 +805,8 @@ _Static_assert(offsetof(gebt_beam_input, ref_pts) == 320, "gebt_beam_input.ref_p
 _Static_assert(offsetof(gebt_beam_input, n_ref) == 328, "gebt_beam_input.n_ref offset");
 _Static_assert(offsetof(gebt_beam_input, sections) == 336, "gebt_beam_input.sections offset");
 _Static_assert(offsetof(gebt_beam_input, n_sections) == 344, "gebt_beam_input.n_sections offset");
+_Static_assert(offsetof(gebt_beam_input, root_velocity_sets_acceleration) == 352,
+               "gebt_beam_input.root_velocity_sets_acceleration offset");
 
 _Static_assert(offsetof(gebt_params, dynamic) == 16, "gebt_params.dynamic offset");
 _Static_assert(offsetof(gebt_params, dt) == 24, "gebt_params.dt offset");
@@ -678,6 +834,17 @@ _Static_assert(offsetof(gebt_constraint, offset) == 48, "gebt_constraint.offset 
 _Static_assert(offsetof(gebt_constraint, axis) == 72, "gebt_constraint.axis offset");
 _Static_assert(offsetof(gebt_constraint, prescribed_u) == 96, "gebt_constraint.prescribed_u offset");
 _Static_assert(offsetof(gebt_constraint, prescribed_q) == 120, "gebt_constraint.prescribed_q offset");
+_Static_assert(offsetof(gebt_constraint, control) == 152, "gebt_constraint.control offset");
+
+_Static_assert(offsetof(gebt_mass_element, h) == 0, "gebt_mass_element.h offset");
+_Static_assert(offsetof(gebt_mass_element, node) == 16, "gebt_mass_element.node offset");
+_Static_assert(offsetof(gebt_mass_element, M_star) == 24, "gebt_mass_element.M_star offset");
+_Static_assert(offsetof(gebt_spring_element, h) == 0, "gebt_spring_element.h offset");
+_Static_assert(offsetof(gebt_spring_element, node0) == 16, "gebt_spring_element.node0 offset");
+_Static_assert(offsetof(gebt_spring_element, node1) == 24, "gebt_spring_element.node1 offset");
+_Static_assert(offsetof(gebt_spring_element, stiffness) == 32, "gebt_spring_element.stiffness offset");
+_Static_assert(offsetof(gebt_spring_element, undeformed_length) == 40,
+               "gebt_spring_element.undeformed_length offset");
 #endif /* C11 */
 
 #endif /* GEBT_GEBT_C_H */
