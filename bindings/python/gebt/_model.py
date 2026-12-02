@@ -1,0 +1,984 @@
+"""Object model over the libgebt C ABI: ``Model``, ``System`` and the ``Simulation`` shell.
+
+* :class:`Model` wraps ``gebt_model``: geometry, topology and constraint *definitions*.  It can
+  be built with ``add_beam`` / ``add_constraint`` and is frozen by :meth:`Model.finalize`.
+* :class:`System` wraps ``gebt_system``: one simulation (a private snapshot of a finalized
+  model).  Create as many as you want from one model; they share nothing and may be stepped
+  independently.  A system stays valid after the model handle is closed.
+* :class:`Simulation` is the convenience shell used by the README: it holds a model plus one
+  system, finalizing the model on construction, and forwards the common operations.
+
+Threading: handles are **not thread safe** (each owns a mutable ``last_error`` slot and the
+solver state is unsynchronised).  Use one handle per thread; distinct systems from the same
+model are independent.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import operator
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+from . import _capi
+
+__all__ = [
+    "SolutionParams",
+    "StepResult",
+    "Model",
+    "System",
+    "Simulation",
+    "Fixed",
+    "Prescribed",
+    "RigidJoint",
+    "RevoluteJoint",
+]
+
+_DOUBLE = ctypes.c_double
+_DOUBLE_P = ctypes.POINTER(ctypes.c_double)
+
+
+# ---------------------------------------------------------------------------------------------
+# Value types
+# ---------------------------------------------------------------------------------------------
+@dataclass
+class SolutionParams:
+    """Solver / analysis parameters; mirrors ``gebt_params``.
+
+    The defaults are the ones ``gebt_model_create(NULL, ...)`` documents: dynamic solve,
+    ``dt = 0.01``, ``rho_inf = 0``, ``max_iter = 10``, ``atol = 1e-5``, ``rtol = 1e-3``,
+    ``static_load_retries = 20``, zero gravity.
+    """
+
+    dynamic: bool = True
+    dt: float = 0.01
+    rho_inf: float = 0.0
+    atol: float = 1e-5
+    rtol: float = 1e-3
+    max_iter: int = 10
+    static_load_retries: int = 20
+    gravity: tuple = (0.0, 0.0, 0.0)
+
+    def __post_init__(self) -> None:
+        if len(self.gravity) != 3:
+            raise ValueError(f"gravity must have 3 components, got {len(self.gravity)}")
+        if int(self.max_iter) < 0:
+            raise ValueError(f"max_iter must be >= 0, got {self.max_iter}")
+        if int(self.static_load_retries) < 0:
+            raise ValueError(
+                f"static_load_retries must be >= 0, got {self.static_load_retries}"
+            )
+
+
+@dataclass
+class StepResult:
+    """Result of one :meth:`System.step`.
+
+    ``converged`` is a **physical** outcome, not an error: ``step()`` returns normally, and
+    ``System.step(strict=True)`` is the opt-in that raises :class:`gebt.NotConverged`.
+
+    ``errors`` is the convergence-error history when ``capture_errors=True`` (up to 64
+    doubles; longer histories are truncated), otherwise ``None``.
+    """
+
+    converged: bool
+    iterations: int
+    solve_attempts: int
+    load_factor: float
+    linear_solve_failed: bool
+    errors: object = None
+
+    def __bool__(self) -> bool:
+        return self.converged
+
+
+# ---------------------------------------------------------------------------------------------
+# Constraint descriptors (mirror the four v1 kinds of gebt_constraint)
+# ---------------------------------------------------------------------------------------------
+def _floats(value, length: int, what: str) -> np.ndarray:
+    array = np.ascontiguousarray(value, dtype=np.float64).reshape(-1)
+    if array.size != length:
+        raise ValueError(f"{what} must have {length} components, got {array.size}")
+    return array
+
+
+def _index(value, what: str) -> int:
+    try:
+        index = operator.index(value)
+    except TypeError:
+        raise TypeError(f"{what} must be an integer, got {type(value).__name__}") from None
+    if index < 0:
+        raise _capi.GebtRangeError(f"{what} must be >= 0, got {index}")
+    return index
+
+
+class _ConstraintBase:
+    """Common conversion into a ``gebt_constraint`` descriptor and its version header."""
+
+    _KIND = -1
+
+    def __init__(self, *, derive_offset: bool = True, offset=(0.0, 0.0, 0.0)) -> None:
+        self.derive_offset = bool(derive_offset)
+        self.offset = _floats(offset, 3, "offset")
+
+    def _header_and_nodes(self, node_a: int, node_b: int) -> _capi.Constraint:
+        descriptor = _capi.Constraint()
+        descriptor.h.struct_size = ctypes.sizeof(_capi.Constraint)
+        descriptor.h.abi_version = _capi.GEBT_ABI_VERSION
+        descriptor.kind = self._KIND
+        descriptor.derive_offset = 1 if self.derive_offset else 0
+        descriptor.node_a = node_a
+        descriptor.node_b = node_b
+        for i in range(3):
+            descriptor.offset.v[i] = float(self.offset[i])
+        return descriptor
+
+    def to_c(self) -> _capi.Constraint:  # pragma: no cover - overridden by subclasses
+        raise NotImplementedError
+
+
+@dataclass
+class Fixed(_ConstraintBase):
+    """Clamp one node (kynema's ``AddFixedBC``): zero displacement/rotation relative to the reference."""
+
+    node: int
+    derive_offset: bool = True
+    offset: tuple = (0.0, 0.0, 0.0)
+
+    _KIND = 0
+
+    def __post_init__(self) -> None:
+        self.node = _index(self.node, "node")
+
+    def to_c(self) -> _capi.Constraint:
+        return self._header_and_nodes(self.node, self.node)
+
+
+@dataclass
+class Prescribed(_ConstraintBase):
+    """Drive one node to the enforced relative motion ``u`` (3-vector) + ``q`` (quaternion, w first)."""
+
+    node: int
+    u: tuple = (0.0, 0.0, 0.0)
+    q: tuple = (1.0, 0.0, 0.0, 0.0)
+    derive_offset: bool = True
+    offset: tuple = (0.0, 0.0, 0.0)
+
+    _KIND = 1
+
+    def __post_init__(self) -> None:
+        self.node = _index(self.node, "node")
+        self.u = _floats(self.u, 3, "u")
+        self.q = _floats(self.q, 4, "q (quaternion, w first)")
+
+    def to_c(self) -> _capi.Constraint:
+        descriptor = self._header_and_nodes(self.node, self.node)
+        for i in range(3):
+            descriptor.prescribed_u.v[i] = float(self.u[i])
+        for i in range(4):
+            descriptor.prescribed_q[i] = float(self.q[i])
+        return descriptor
+
+
+@dataclass
+class RigidJoint(_ConstraintBase):
+    """Weld ``node_b`` onto ``node_a``."""
+
+    node_a: int
+    node_b: int
+    derive_offset: bool = True
+    offset: tuple = (0.0, 0.0, 0.0)
+
+    _KIND = 2
+
+    def __post_init__(self) -> None:
+        self.node_a = _index(self.node_a, "node_a")
+        self.node_b = _index(self.node_b, "node_b")
+
+    def to_c(self) -> _capi.Constraint:
+        return self._header_and_nodes(self.node_a, self.node_b)
+
+
+@dataclass
+class RevoluteJoint(_ConstraintBase):
+    """Hinge ``node_b`` to ``node_a`` about ``axis`` (expressed in the base node's reference frame)."""
+
+    node_a: int
+    node_b: int
+    axis: tuple = (0.0, 0.0, 1.0)
+    derive_offset: bool = True
+    offset: tuple = (0.0, 0.0, 0.0)
+
+    _KIND = 3
+
+    def __post_init__(self) -> None:
+        self.node_a = _index(self.node_a, "node_a")
+        self.node_b = _index(self.node_b, "node_b")
+        self.axis = _floats(self.axis, 3, "axis")
+
+    def to_c(self) -> _capi.Constraint:
+        descriptor = self._header_and_nodes(self.node_a, self.node_b)
+        for i in range(3):
+            descriptor.axis.v[i] = float(self.axis[i])
+        return descriptor
+
+
+# ---------------------------------------------------------------------------------------------
+# Small conversion helpers
+# ---------------------------------------------------------------------------------------------
+def _params_to_c(params: SolutionParams) -> _capi.Params:
+    descriptor = _capi.Params()
+    descriptor.h.struct_size = ctypes.sizeof(_capi.Params)
+    descriptor.h.abi_version = _capi.GEBT_ABI_VERSION
+    descriptor.dynamic = 1 if params.dynamic else 0
+    descriptor.dt = float(params.dt)
+    descriptor.rho_inf = float(params.rho_inf)
+    descriptor.atol = float(params.atol)
+    descriptor.rtol = float(params.rtol)
+    descriptor.max_iter = int(params.max_iter)
+    descriptor.static_load_retries = int(params.static_load_retries)
+    for i, value in enumerate(params.gravity):
+        descriptor.gravity.v[i] = float(value)
+    return descriptor
+
+
+def _pose(value, what: str) -> np.ndarray:
+    return _floats(value, 7, what)
+
+
+def _quadrature_rule(value) -> int:
+    if isinstance(value, str):
+        key = value.strip().lower().replace("_", "-")
+        rules = {"gauss-legendre": 0, "legendre": 0, "gauss-lobatto": 1, "lobatto": 1}
+        if key in rules:
+            return rules[key]
+        raise ValueError(
+            f"quadrature must be 'gauss-legendre' or 'gauss-lobatto', got {value!r}"
+        )
+    if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
+        return value
+    raise ValueError(
+        f"quadrature must be 'gauss-legendre'/'gauss-lobatto' or 0/1, got {value!r}"
+    )
+
+
+def _quadrature_style(value) -> int:
+    if isinstance(value, str):
+        key = value.strip().lower().replace("_", "-")
+        styles = {"segmented": 0, "whole-beam": 1, "wholebeam": 1}
+        if key in styles:
+            return styles[key]
+        raise ValueError(f"style must be 'segmented' or 'whole-beam', got {value!r}")
+    if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
+        return value
+    raise ValueError(f"style must be 'segmented'/'whole-beam' or 0/1, got {value!r}")
+
+
+def _root_kind(root):
+    if isinstance(root, str):
+        key = root.strip().lower()
+        if key == "fixed":
+            return 1, None
+        if key == "free":
+            return 0, None
+        raise ValueError(f"root must be 'fixed', 'free' or ('prescribed', u7), got {root!r}")
+    if isinstance(root, int) and not isinstance(root, bool) and root in (0, 1, 2):
+        return root, None
+    if isinstance(root, (tuple, list)) and len(root) == 2:
+        name, value = root
+        if isinstance(name, str) and name.strip().lower() == "prescribed":
+            return 2, _pose(value, "prescribed root u (7 values: xyz + quaternion)")
+    raise ValueError(f"root must be 'fixed', 'free' or ('prescribed', u7), got {root!r}")
+
+
+def _matrix36(value, what: str) -> np.ndarray:
+    array = np.ascontiguousarray(value, dtype=np.float64)
+    if array.size != 36:
+        raise ValueError(
+            f"{what} must be a 6x6 matrix or 36 row-major values, got {array.size} values"
+        )
+    return array.reshape(36)
+
+
+# ---------------------------------------------------------------------------------------------
+# Model: geometry/topology/constraint definitions; frozen by finalize()
+# ---------------------------------------------------------------------------------------------
+class Model:
+    """Wrapper of one ``gebt_model`` handle.
+
+    Build a model with :meth:`add_beam` / :meth:`add_constraint`, call :meth:`finalize`, then
+    create as many systems as needed with :meth:`system`.  After ``finalize()`` the model is
+    frozen (``add_*`` raises :class:`gebt.GebtModelFrozenError`) but remains usable as a
+    template.  ``dt <= 0`` and other parameter-domain violations raise
+    :class:`gebt.GebtRangeError` (a ``ValueError``/``IndexError``) with the C-side message.
+
+    Parameters
+    ----------
+    params : SolutionParams, optional
+        Solver parameters; keyword arguments are accepted as a shorthand
+        (``Model(dynamic=True, dt=0.005)``).  With ``params`` given, keyword arguments
+        override fields of that object.
+    """
+
+    def __init__(self, params: SolutionParams | None = None, **kwargs) -> None:
+        if params is not None and not isinstance(params, SolutionParams):
+            raise TypeError(
+                f"params must be a gebt.SolutionParams, got {type(params).__name__}"
+            )
+        if params is None:
+            params = SolutionParams(**kwargs)
+        elif kwargs:
+            params = replace(params, **kwargs)
+        self._params = params
+        self._h = None
+        self._finalized = False
+        descriptor = _params_to_c(params)
+        handle = ctypes.c_void_p()
+        status = _capi._lib().gebt_model_create(ctypes.byref(descriptor), ctypes.byref(handle))
+        _capi.check_status(status, "gebt_model_create")
+        if not handle.value:
+            raise _capi.GebtError("gebt_model_create returned no handle")
+        self._h = handle
+
+    @classmethod
+    def _wrap(cls, handle, params: SolutionParams, finalized: bool) -> "Model":
+        model = cls.__new__(cls)
+        model._params = params
+        model._h = handle
+        model._finalized = bool(finalized)
+        return model
+
+    # -- lifecycle --------------------------------------------------------------------------
+    def _require_handle(self):
+        if self._h is None:
+            raise _capi.GebtStateError("Model is closed")
+        return self._h
+
+    def close(self) -> None:
+        """Destroy the C handle.  Idempotent; systems created earlier stay valid."""
+        handle = self._h
+        if handle is None:
+            return
+        self._h = None
+        self._finalized = False
+        status = _capi._lib().gebt_model_destroy(handle)
+        _capi.check_status(status, "gebt_model_destroy")
+
+    def __enter__(self) -> "Model":
+        self._require_handle()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        self.close()
+        return False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __repr__(self) -> str:
+        state = "closed" if self._h is None else ("finalized" if self._finalized else "open")
+        return f"<gebt.Model {state}>"
+
+    # -- properties -------------------------------------------------------------------------
+    @property
+    def params(self) -> SolutionParams:
+        """The solver parameters this model was created with."""
+        return self._params
+
+    @property
+    def finalized(self) -> bool:
+        """Whether :meth:`finalize` has succeeded (the model is frozen)."""
+        return self._finalized
+
+    @property
+    def num_nodes(self) -> int:
+        """Number of nodes in the finalized model; ``0`` before finalize."""
+        return int(_capi._lib().gebt_model_num_nodes(self._require_handle()))
+
+    # -- building ---------------------------------------------------------------------------
+    def add_beam(
+        self,
+        *,
+        element_order: int,
+        ref_axis,
+        sections,
+        quadrature="gauss-legendre",
+        style="whole-beam",
+        section_refinement: int = 0,
+        damping=None,
+        root="fixed",
+        root_position=None,
+        root_velocity=None,
+        root_acceleration=None,
+    ) -> int:
+        """Append one beam body and return its body index (0-based, in add order).
+
+        Parameters
+        ----------
+        element_order : int
+            Spectral order ``p``; the beam gets ``p + 1`` nodes (``>= 1``).
+        ref_axis : sequence of ``(s, (x, y, z))``
+            Reference-axis keypoints, ``s`` parametric in ``[0, 1]`` (first 0, last 1).  The
+            library fits the sparse keypoints with a cubic spline.
+        sections : sequence of ``(s, mass6, stiffness6)``
+            User sections.  ``mass6``/``stiffness6`` are 6x6 matrices (or 36 row-major
+            doubles) in the material frame, section order
+            ``[axial, shear1, shear2, bend1, bend2, torsion]``.
+        quadrature : str or int
+            ``"gauss-legendre"`` (0) or ``"gauss-lobatto"`` (1).
+        style : str or int
+            ``"segmented"`` (0) or ``"whole-beam"`` (1).
+        section_refinement : int
+            Extra quadrature points between user sections.  ``element_order`` gives the
+            5-point Gauss-Legendre whole-beam rule used by the cross-validation cases.
+        damping : sequence of 6 floats, optional
+            Stiffness-proportional damping coefficients ``mu`` (default zeros).
+        root : str or tuple
+            ``"fixed"`` (1), ``"free"`` (0) or ``("prescribed", u7)`` (2), where ``u7`` is
+            ``[dx, dy, dz, qw, qx, qy, qz]``.
+        root_position : 7 floats, optional
+            Whole-beam placement ``[x, y, z, qw, qx, qy, qz]`` (default identity).
+        root_velocity, root_acceleration : 6 floats, optional
+            Initial root velocity / acceleration (default zeros).
+
+        Returns
+        -------
+        int
+            Body index of the new beam.
+        """
+        handle = self._require_handle()
+        order = int(element_order)
+        rule = _quadrature_rule(quadrature)
+        quad_style = _quadrature_style(style)
+        refinement = int(section_refinement)
+        if refinement < 0:
+            raise ValueError(f"section_refinement must be >= 0, got {section_refinement}")
+        root_kind, prescribed_root = _root_kind(root)
+
+        # Reference axis: keep both buffers alive until the C call returns (the library copies).
+        points = []
+        for index, item in enumerate(ref_axis):
+            if len(item) != 2:
+                raise ValueError(
+                    f"ref_axis[{index}] must be (s, (x, y, z)), got {len(item)} elements"
+                )
+            s, xyz = item
+            points.append((float(s), _floats(xyz, 3, f"ref_axis[{index}] xyz")))
+        ref_s = np.array([point[0] for point in points], dtype=np.float64)
+        ref_pts = np.empty((len(points), 3), dtype=np.float64)
+        for index, point in enumerate(points):
+            ref_pts[index] = point[1]
+
+        # Sections: each carries its own version header, as the C ABI requires.
+        section_count = len(sections)
+        section_array = (_capi.Section * section_count)()
+        for index, item in enumerate(sections):
+            if len(item) != 3:
+                raise ValueError(
+                    f"sections[{index}] must be (s, mass6, stiffness6), got {len(item)} elements"
+                )
+            s, mass, stiffness = item
+            section = section_array[index]
+            section.h.struct_size = ctypes.sizeof(_capi.Section)
+            section.h.abi_version = _capi.GEBT_ABI_VERSION
+            section.s = float(s)
+            mass36 = _matrix36(mass, f"sections[{index}] mass")
+            stiffness36 = _matrix36(stiffness, f"sections[{index}] stiffness")
+            ctypes.memmove(
+                ctypes.addressof(section.mass), mass36.ctypes.data, 36 * ctypes.sizeof(_DOUBLE)
+            )
+            ctypes.memmove(
+                ctypes.addressof(section.stiffness),
+                stiffness36.ctypes.data,
+                36 * ctypes.sizeof(_DOUBLE),
+            )
+
+        mu = np.zeros(6) if damping is None else _floats(damping, 6, "damping")
+        root_pose = (
+            _pose(root_position, "root_position")
+            if root_position is not None
+            else np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        )
+        root_v = (
+            _floats(root_velocity, 6, "root_velocity")
+            if root_velocity is not None
+            else np.zeros(6)
+        )
+        root_vd = (
+            _floats(root_acceleration, 6, "root_acceleration")
+            if root_acceleration is not None
+            else np.zeros(6)
+        )
+
+        beam = _capi.BeamInput()
+        beam.h.struct_size = ctypes.sizeof(_capi.BeamInput)
+        beam.h.abi_version = _capi.GEBT_ABI_VERSION
+        beam.element_order = order
+        beam.quadrature_rule = rule
+        beam.quadrature_style = quad_style
+        beam.section_refinement = refinement
+        for i in range(6):
+            beam.mu[i] = float(mu[i])
+        beam.root_kind = root_kind
+        if prescribed_root is not None:
+            for i in range(7):
+                beam.root_u.p[i] = float(prescribed_root[i])
+        for i in range(7):
+            beam.root_position.p[i] = float(root_pose[i])
+        for i in range(6):
+            beam.root_velocity.v[i] = float(root_v[i])
+            beam.root_acceleration.v[i] = float(root_vd[i])
+        beam.ref_s = ref_s.ctypes.data_as(_DOUBLE_P)
+        beam.ref_pts = ref_pts.ctypes.data_as(_DOUBLE_P)
+        beam.n_ref = len(points)
+        beam.sections = ctypes.cast(section_array, ctypes.POINTER(_capi.Section))
+        beam.n_sections = section_count
+
+        body = ctypes.c_size_t(0)
+        status = _capi._lib().gebt_model_add_beam(handle, ctypes.byref(beam), ctypes.byref(body))
+        _capi.check_status(status, "gebt_model_add_beam", handle=handle)
+        return int(body.value)
+
+    def add_constraint(self, constraint) -> int:
+        """Append one constraint descriptor (``Fixed``/``Prescribed``/``RigidJoint``/``RevoluteJoint``).
+
+        Returns the model-level constraint id (0-based, in add order).  Node ids are checked
+        against the full model numbering by :meth:`finalize`, not here.
+        """
+        if not isinstance(constraint, _ConstraintBase):
+            raise TypeError(
+                "constraint must be gebt.Fixed, gebt.Prescribed, gebt.RigidJoint or "
+                f"gebt.RevoluteJoint, got {type(constraint).__name__}"
+            )
+        handle = self._require_handle()
+        descriptor = constraint.to_c()
+        identifier = ctypes.c_size_t(0)
+        status = _capi._lib().gebt_model_add_constraint(
+            handle, ctypes.byref(descriptor), ctypes.byref(identifier)
+        )
+        _capi.check_status(status, "gebt_model_add_constraint", handle=handle)
+        return int(identifier.value)
+
+    # -- freeze & derive --------------------------------------------------------------------
+    def finalize(self) -> None:
+        """Freeze the model: build the discrete model and validate it.  Idempotent."""
+        handle = self._require_handle()
+        status = _capi._lib().gebt_model_finalize(handle)
+        _capi.check_status(status, "gebt_model_finalize", handle=handle)
+        self._finalized = True
+
+    def system(self) -> "System":
+        """Create a new, independent :class:`System` (a deep snapshot of this model)."""
+        handle = self._require_handle()
+        out = ctypes.c_void_p()
+        status = _capi._lib().gebt_system_create(handle, ctypes.byref(out))
+        _capi.check_status(status, "gebt_system_create", system=True)
+        if not out.value:
+            raise _capi.GebtError("gebt_system_create returned no handle")
+        return System._wrap(out)
+
+    def clone(self) -> "Model":
+        """Deep-copy the model (including its frozen flag and constraint list)."""
+        handle = self._require_handle()
+        out = ctypes.c_void_p()
+        status = _capi._lib().gebt_model_clone(handle, ctypes.byref(out))
+        _capi.check_status(status, "gebt_model_clone", handle=handle)
+        if not out.value:
+            raise _capi.GebtError("gebt_model_clone returned no handle")
+        return Model._wrap(out, self._params, self._finalized)
+
+
+# ---------------------------------------------------------------------------------------------
+# System: one simulation, a private snapshot of a finalized model
+# ---------------------------------------------------------------------------------------------
+class System:
+    """Wrapper of one ``gebt_system`` handle.
+
+    Create systems with :meth:`Model.system`; the system owns a deep copy of the model, so it
+    stays valid after the model handle is closed.  ``set_*_load`` **assigns**; ``add_*_load``
+    accumulates.  Loads are global-frame ``[Fx, Fy, Fz, Mx, My, Mz]``.
+    """
+
+    def __init__(self, handle) -> None:
+        self._h = handle
+
+    @classmethod
+    def _wrap(cls, handle) -> "System":
+        return cls(handle)
+
+    # -- lifecycle --------------------------------------------------------------------------
+    def _require_handle(self):
+        if self._h is None:
+            raise _capi.GebtStateError("System is closed")
+        return self._h
+
+    def close(self) -> None:
+        """Destroy the C handle.  Idempotent."""
+        handle = self._h
+        if handle is None:
+            return
+        self._h = None
+        status = _capi._lib().gebt_system_destroy(handle)
+        _capi.check_status(status, "gebt_system_destroy", system=True)
+
+    def __enter__(self) -> "System":
+        self._require_handle()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        self.close()
+        return False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __repr__(self) -> str:
+        state = "closed" if self._h is None else "open"
+        return f"<gebt.System {state}>"
+
+    # -- properties -------------------------------------------------------------------------
+    @property
+    def num_nodes(self) -> int:
+        """Number of nodes in this system."""
+        return int(_capi._lib().gebt_system_num_nodes(self._require_handle()))
+
+    @property
+    def num_constraint_rows(self) -> int:
+        """Number of constraint rows (= size of the multiplier vector)."""
+        return int(_capi._lib().gebt_system_num_constraint_rows(self._require_handle()))
+
+    @property
+    def time(self) -> float:
+        """Simulation time = ``time_step_index * dt``, in seconds."""
+        return float(_capi._lib().gebt_system_time(self._require_handle()))
+
+    @property
+    def time_step_index(self) -> int:
+        """Number of steps taken so far."""
+        return int(_capi._lib().gebt_system_time_step_index(self._require_handle()))
+
+    # -- stepping ---------------------------------------------------------------------------
+    def step(self, strict: bool = False, capture_errors: bool = False) -> StepResult:
+        """Advance the solution by one step and return a :class:`StepResult`.
+
+        Non-convergence is not an error: the result reports ``converged=False`` and the
+        default call does not raise.  ``strict=True`` raises
+        :class:`gebt.NotConverged` instead (the result is attached as ``.result``).
+        ``capture_errors=True`` reads up to 64 doubles of convergence-error history into
+        ``StepResult.errors``; longer histories are truncated (the step still succeeds).
+        """
+        handle = self._require_handle()
+        result = _capi.StepResult()
+        result.h.struct_size = ctypes.sizeof(_capi.StepResult)
+        result.h.abi_version = _capi.GEBT_ABI_VERSION
+        history = None
+        needed = None
+        if capture_errors:
+            history = (ctypes.c_double * 64)()
+            needed = ctypes.c_size_t(0)
+            result.err_buf = ctypes.cast(history, _DOUBLE_P)
+            result.err_cap = 64
+            result.err_len = ctypes.pointer(needed)
+        status = _capi._lib().gebt_system_step(handle, ctypes.byref(result))
+        truncated = capture_errors and status == _capi.GEBT_SIZE_MISMATCH
+        if not truncated:
+            _capi.check_status(status, "gebt_system_step", handle=handle, system=True)
+        errors = None
+        if capture_errors:
+            entries = int(needed.value)
+            entries = min(entries, 64)
+            errors = np.frombuffer(history, dtype=np.float64, count=entries).copy()
+        step_result = StepResult(
+            converged=bool(result.converged),
+            iterations=int(result.iterations),
+            solve_attempts=int(result.solve_attempts),
+            load_factor=float(result.load_factor),
+            linear_solve_failed=bool(result.linear_solve_failed),
+            errors=errors,
+        )
+        if strict and not step_result.converged:
+            raise _capi.NotConverged(
+                f"step did not converge (iterations={step_result.iterations}, "
+                f"load_factor={step_result.load_factor:g})",
+                step_result,
+            )
+        return step_result
+
+    # -- loads ------------------------------------------------------------------------------
+    def set_node_load(self, node: int, loads) -> None:
+        """Assign the external load of one node (global ``[Fx, Fy, Fz, Mx, My, Mz]``)."""
+        handle = self._require_handle()
+        index = _index(node, "node")
+        record = _floats(loads, 6, "loads")
+        status = _capi._lib().gebt_system_set_node_load(
+            handle, index, record.ctypes.data_as(_DOUBLE_P)
+        )
+        _capi.check_status(status, "gebt_system_set_node_load", handle=handle, system=True)
+
+    def add_node_load(self, node: int, loads) -> None:
+        """Accumulate the external load of one node."""
+        handle = self._require_handle()
+        index = _index(node, "node")
+        record = _floats(loads, 6, "loads")
+        status = _capi._lib().gebt_system_add_node_load(
+            handle, index, record.ctypes.data_as(_DOUBLE_P)
+        )
+        _capi.check_status(status, "gebt_system_add_node_load", handle=handle, system=True)
+
+    def set_node_loads(self, loads) -> None:
+        """Assign every node's load from a ``(num_nodes, 6)`` float64 array.
+
+        The array is passed to the C ABI by pointer (no intermediate copy when it is already
+        C-contiguous float64); the library copies it before returning.
+        """
+        handle = self._require_handle()
+        count = self.num_nodes
+        array = np.ascontiguousarray(loads, dtype=np.float64)
+        if array.shape != (count, 6):
+            raise ValueError(
+                f"loads must have shape ({count}, 6) for this system, got {array.shape}"
+            )
+        status = _capi._lib().gebt_system_set_node_loads(
+            handle, array.ctypes.data_as(ctypes.POINTER(_capi.NodeLoads)), 0, count, 0
+        )
+        _capi.check_status(status, "gebt_system_set_node_loads", handle=handle, system=True)
+
+    def add_node_loads(self, loads) -> None:
+        """Accumulate per-node loads from a ``(num_nodes, 6)`` array.
+
+        The C ABI has no bulk-accumulate entry point, so this is one
+        ``gebt_system_add_node_load`` call per node.
+        """
+        array = np.ascontiguousarray(loads, dtype=np.float64)
+        count = self.num_nodes
+        if array.shape != (count, 6):
+            raise ValueError(
+                f"loads must have shape ({count}, 6) for this system, got {array.shape}"
+            )
+        for node in range(count):
+            self.add_node_load(node, array[node])
+
+    def clear_loads(self) -> None:
+        """Zero every node's external load."""
+        handle = self._require_handle()
+        status = _capi._lib().gebt_system_clear_loads(handle)
+        _capi.check_status(status, "gebt_system_clear_loads", handle=handle, system=True)
+
+    def set_tip_load(self, loads) -> None:
+        """Convenience: assign the load of the **last** node.
+
+        ABI v1 has no body/tip query, so "tip" means "last node of the model" (one beam built
+        with the default node ordering).  Use :meth:`set_node_load` when the node index is
+        known.
+        """
+        count = self.num_nodes
+        if count == 0:
+            raise _capi.GebtStateError("System has no nodes")
+        self.set_node_load(count - 1, loads)
+
+    # -- state ------------------------------------------------------------------------------
+    def read_node_states(self, out=None) -> np.ndarray:
+        """Copy the node states into ``out`` (or a new ``(num_nodes,)`` structured array).
+
+        ``out``, when given, must be a one-dimensional, C-contiguous ``gebt.NODE_DTYPE``
+        array holding at least ``num_nodes`` records; the first ``num_nodes`` records are
+        overwritten and a larger buffer's tail is left untouched.  A too-small buffer raises
+        :class:`gebt.GebtSizeError`; a wrong dtype/shape/contiguity raises ``ValueError``.
+        """
+        handle = self._require_handle()
+        count = int(_capi._lib().gebt_system_num_nodes(handle))
+        if out is None:
+            out = np.empty(count, dtype=_capi.NODE_DTYPE)
+        else:
+            if not isinstance(out, np.ndarray):
+                raise TypeError(f"out must be a numpy.ndarray, got {type(out).__name__}")
+            if out.dtype != _capi.NODE_DTYPE:
+                raise ValueError(
+                    f"out must have dtype gebt.NODE_DTYPE (itemsize 264), got {out.dtype}"
+                )
+            if out.ndim != 1:
+                raise ValueError(f"out must be one-dimensional, got shape {out.shape}")
+            if not out.flags.c_contiguous:
+                raise ValueError("out must be C contiguous")
+            if out.size < count:
+                raise _capi.GebtSizeError(
+                    f"out holds {out.size} node records but the system has {count}; "
+                    "allocate np.empty(system.num_nodes, dtype=gebt.NODE_DTYPE)"
+                )
+        if count:
+            status = _capi._lib().gebt_system_get_node_states(
+                handle,
+                out.ctypes.data_as(ctypes.POINTER(_capi.NodeData)),
+                0,
+                count,
+                0,
+            )
+            _capi.check_status(
+                status, "gebt_system_get_node_states", handle=handle, system=True
+            )
+        return out
+
+    def node_states(self) -> np.ndarray:
+        """Return a new ``(num_nodes,)`` structured array of the current node states."""
+        return self.read_node_states()
+
+    def constraint_loads(self) -> np.ndarray:
+        """Return the constraint multipliers (constraint-row loads) as a new float64 array."""
+        handle = self._require_handle()
+        needed = ctypes.c_size_t(0)
+        status = _capi._lib().gebt_system_get_constraint_loads(
+            handle, None, 0, ctypes.byref(needed)
+        )
+        _capi.check_status(
+            status, "gebt_system_get_constraint_loads", handle=handle, system=True
+        )
+        rows = int(needed.value)
+        loads = np.empty(rows, dtype=np.float64)
+        if rows:
+            status = _capi._lib().gebt_system_get_constraint_loads(
+                handle, loads.ctypes.data_as(_DOUBLE_P), rows, ctypes.byref(needed)
+            )
+            _capi.check_status(
+                status, "gebt_system_get_constraint_loads", handle=handle, system=True
+            )
+        return loads
+
+    # -- save / restore ---------------------------------------------------------------------
+    def save(self) -> None:
+        """Save the complete state (motion, multipliers, prescribed values) for a later restore."""
+        handle = self._require_handle()
+        status = _capi._lib().gebt_system_save(handle)
+        _capi.check_status(status, "gebt_system_save", handle=handle, system=True)
+
+    def restore(self) -> None:
+        """Restore the state saved by the last :meth:`save` (raises if never saved)."""
+        handle = self._require_handle()
+        status = _capi._lib().gebt_system_restore(handle)
+        _capi.check_status(status, "gebt_system_restore", handle=handle, system=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# Simulation: convenience shell that owns one system built from a model
+# ---------------------------------------------------------------------------------------------
+class Simulation:
+    """Convenience shell: a model plus one system, finalizing the model on construction.
+
+    The model may be shared/borrowed: :meth:`close` destroys only the system this simulation
+    created (it never destroys the model passed in).  Use ``with`` for scoping::
+
+        with gebt.Simulation(model) as sim:
+            sim.set_tip_load([0, 0, 150, 0, 0, 0])
+            result = sim.step()
+
+    The explicit two-level API (:class:`Model` + :class:`System`) remains available when more
+    than one system is needed.
+    """
+
+    def __init__(self, model: Model) -> None:
+        if not isinstance(model, Model):
+            raise TypeError(f"model must be a gebt.Model, got {type(model).__name__}")
+        self._model = model
+        self._system = None
+        if not model.finalized:
+            model.finalize()
+        self._system = model.system()
+
+    @property
+    def model(self) -> Model:
+        """The model this simulation is built from (borrowed, not owned)."""
+        return self._model
+
+    @property
+    def system(self) -> System:
+        """The system this simulation drives."""
+        if self._system is None:
+            raise _capi.GebtStateError("Simulation is closed")
+        return self._system
+
+    def close(self) -> None:
+        """Destroy the simulation's system.  The model passed in is left open.  Idempotent."""
+        system = self._system
+        if system is None:
+            return
+        self._system = None
+        system.close()
+
+    def __enter__(self) -> "Simulation":
+        if self._system is None:
+            raise _capi.GebtStateError("Simulation is closed")
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        self.close()
+        return False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __repr__(self) -> str:
+        state = "closed" if self._system is None else "open"
+        return f"<gebt.Simulation {state}>"
+
+    # -- forwarded operations ---------------------------------------------------------------
+    def step(self, strict: bool = False, capture_errors: bool = False) -> StepResult:
+        """Advance one step; see :meth:`System.step`."""
+        return self.system.step(strict=strict, capture_errors=capture_errors)
+
+    def set_node_load(self, node: int, loads) -> None:
+        self.system.set_node_load(node, loads)
+
+    def add_node_load(self, node: int, loads) -> None:
+        self.system.add_node_load(node, loads)
+
+    def set_node_loads(self, loads) -> None:
+        self.system.set_node_loads(loads)
+
+    def add_node_loads(self, loads) -> None:
+        self.system.add_node_loads(loads)
+
+    def clear_loads(self) -> None:
+        self.system.clear_loads()
+
+    def set_tip_load(self, loads) -> None:
+        self.system.set_tip_load(loads)
+
+    def read_node_states(self, out=None) -> np.ndarray:
+        return self.system.read_node_states(out=out)
+
+    def node_states(self) -> np.ndarray:
+        return self.system.node_states()
+
+    def constraint_loads(self) -> np.ndarray:
+        return self.system.constraint_loads()
+
+    def save(self) -> None:
+        self.system.save()
+
+    def restore(self) -> None:
+        self.system.restore()
+
+    @property
+    def num_nodes(self) -> int:
+        return self.system.num_nodes
+
+    @property
+    def num_constraint_rows(self) -> int:
+        return self.system.num_constraint_rows
+
+    @property
+    def time(self) -> float:
+        return self.system.time
+
+    @property
+    def time_step_index(self) -> int:
+        return self.system.time_step_index

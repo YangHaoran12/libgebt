@@ -5,9 +5,37 @@ beam formulation. The scope is structural beams, with Eigen 5.x as the only thir
 dependency. The C++ entry point is `include/gebt/`: the public facade lives in
 `include/gebt/api/` and keeps Eigen out of the boundary. The **C ABI is implemented** in
 `include/gebt/gebt_c.h` (pure C11; design recorded in
-[docs/abi_overview.md](docs/abi_overview.md)), so Python and Julia bindings can be built on
-it. The Python wrapper itself is still planned; its shape is sketched in
-[docs/python_binding_options.md](docs/python_binding_options.md).
+[docs/abi_overview.md](docs/abi_overview.md)), so Python and Julia bindings can be built on it.
+The **Python wrapper is implemented** in [`bindings/python/gebt`](bindings/python/gebt)
+(ctypes over that ABI, numpy is the only runtime dependency; design in
+[docs/python_binding_options.md](docs/python_binding_options.md)):
+
+```python
+import numpy as np
+import gebt
+
+mass = np.diag([8.538e-2, 8.538e-2, 8.538e-2, 1.4433e-2, 0.4097e-2, 1.0336e-2])
+stiffness = np.diag([1368.17e3, 88.56e3, 38.78e3, 16.96e3, 59.12e3, 141.47e3])
+model = gebt.Model(dynamic=True, dt=0.005, atol=1e-7, rtol=1e-5, max_iter=15)
+model.add_beam(
+    element_order=4, section_refinement=4,
+    ref_axis=[(0.0, (0.0, 0.0, 0.0)), (1.0, (10.0, 0.0, 0.0))],
+    sections=[(0.0, mass, stiffness), (1.0, mass, stiffness)],
+    damping=np.zeros(6), root="fixed")
+model.finalize()
+with gebt.Simulation(model) as sim:
+    sim.set_tip_load([0.0, 0.0, 150.0, 0.0, 0.0, 0.0])
+    for _ in range(3):
+        result = sim.step()          # StepResult; non-convergence does not raise
+    print(result.converged, sim.node_states()[-1]["displacement"][:3])
+```
+
+Run the Python test suite (pytest; `GEBT_LIB` defaults to `build/libgebt.so` in the tests):
+
+```sh
+GEBT_LIB=$PWD/build/libgebt.so PYTHONPATH=$PWD/bindings/python \
+    python3 -m pytest bindings/python/tests -q
+```
 
 ## Status
 
@@ -104,6 +132,7 @@ include/gebt/
   step/       one generalized-alpha step
   gebt_c.h    pure C11 ABI over the facade (two-level model/system handles)
 src/          implementations, one .cpp per layer, plus src/api/ for the facade and C ABI
+bindings/     Python API (ctypes over the C ABI) and its pytest suite
 tests/        the 40 ctest regressions: core, xval_*, api_*, capi_*
 xval/         kynema-fmb golden trajectories, generators and step-by-step comparison
 docs/         audit, ABI decisions, intentional deviations and the doc index

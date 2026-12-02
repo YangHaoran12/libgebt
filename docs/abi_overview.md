@@ -120,6 +120,10 @@ gebt_system_num_nodes / num_constraint_rows / time / time_step_index
   约束重放）。`ctest` 36/36：`capi_single_beam` 经 C ABI 复现 `dynamic_composite` golden
   （最差 5.33e-10），`capi_contract` 覆盖码表/冻结/多 system 独立/save-restore/4 种约束，
   `capi_header_c11` 用 `gcc -std=c11 -fsyntax-only` 验证纯 C 头。下一步：Python ctypes。
+- **2026-12-02**：Python API v1 已实现（`bindings/python/gebt/`，纯 ctypes + numpy）：
+  `Model`/`System`/`Simulation`、264 B `NODE_DTYPE` 结构化数组与 `read_node_states(out=)`
+  零分配路径、状态码→异常（含 per-handle 两段式 `last_error`）、惰性库加载。pytest 全绿；
+  `dynamic_composite` golden 经 Python API 复现最差 5.3e-10。C++/C ABI 未改动，`ctest` 仍 36/36。
 
 ## 3. 实现顺序与工作量（估）
 
