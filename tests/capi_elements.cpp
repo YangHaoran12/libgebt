@@ -763,12 +763,12 @@ void RunRotationControl() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Case 4: the new / changed descriptors are the frozen v1.2 sizes
+// Case 4: the new / changed descriptors are the frozen v1.3 sizes
 // ---------------------------------------------------------------------------------------------
 void RunVersionAndLayout() {
-    Section("v1.2 version, descriptor sizes and offsets");
+    Section("v1.3 version, descriptor sizes and offsets");
     CHECK(gebt_abi_version() == GEBT_ABI_VERSION);
-    CHECK(GEBT_ABI_VERSION == 0x00010002u);
+    CHECK(GEBT_ABI_VERSION == 0x00010003u);
     CHECK(sizeof(gebt_header) == 16);
     CHECK(sizeof(gebt_node_input) == 216);
     CHECK(sizeof(gebt_node_data) == 264);
@@ -777,7 +777,7 @@ void RunVersionAndLayout() {
     CHECK(sizeof(gebt_mass_element) == 312);
     CHECK(sizeof(gebt_spring_element) == 48);
     CHECK(sizeof(gebt_params) == 96);
-    CHECK(sizeof(gebt_beam_input) == 384);  // v1.2: 360 -> 384 (reference twist arrays)
+    CHECK(sizeof(gebt_beam_input) == 416);  // v1.3: 384 -> 416 (explicit nodes/quadrature)
     CHECK(sizeof(gebt_step_result) == 80);
 
     CHECK(offsetof(gebt_beam_input, root_velocity_sets_acceleration) == 352);

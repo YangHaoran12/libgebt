@@ -1,4 +1,13 @@
-// C ABI v1.2: the thin, exception-free shell over the C++ facade in the <gebt/api> headers.
+// C ABI v1.3: the thin, exception-free shell over the C++ facade in the <gebt/api> headers.
+//
+// v1.3 adds the facade's EXPLICIT GEOMETRY entry point, purely additively:
+//   * gebt_beam_input gains `nodes` / `n_nodes` and `quadrature` / `n_quadrature` at offsets
+//     384/392/400/408 (384 -> 416 B), plus the value type gebt_quadrature_point {xi, weight}.
+//     n_nodes >= 2 switches the body to explicit geometry: the C layer copies gebt_node_input
+//     records (x0/u0/v0/vd0/s -- api::NodeInput is layout-compatible since v1.3 appended the same
+//     `s` at the same offset) and gebt_quadrature_point records and calls
+//     BeamBuilder::SetExplicitNodes / SetExplicitQuadrature. The fitted path (n_nodes == 0) is
+//     untouched.
 //
 // v1.2 adds the facade capabilities that landed after v1.1, all purely additive:
 //   * the reference twist distribution (gebt_beam_input.ref_twist_s/ref_twist/n_twist, 360 -> 384
@@ -50,6 +59,7 @@
 #include "gebt/gebt_c.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -74,6 +84,14 @@ static_assert(sizeof(gebt_vec6) == 48, "gebt_vec6 layout");
 static_assert(sizeof(gebt_pose) == 56, "gebt_pose layout");
 static_assert(sizeof(gebt_matrix6) == 288, "gebt_matrix6 layout");
 static_assert(sizeof(gebt_node_input) == 216, "gebt_node_input layout");
+// v1.3: api::NodeInput grew the `s` field the C record always had, at the same tail offset, so the
+// two records are now layout-compatible. That is what lets the explicit-geometry C entry point be a
+// straight copy of the motion half instead of a translation table (and it is why the field was
+// appended rather than inserted).
+static_assert(sizeof(gebt::api::NodeInput) == sizeof(gebt_node_input),
+              "api::NodeInput must stay layout-compatible with gebt_node_input");
+static_assert(offsetof(gebt::api::NodeInput, s) == offsetof(gebt_node_input, s),
+              "api::NodeInput.s offset");
 static_assert(sizeof(gebt_node_data) == 264, "gebt_node_data layout");
 static_assert(sizeof(gebt_node_loads) == 48, "gebt_node_loads layout");
 static_assert(sizeof(gebt_section) == 600, "gebt_section layout");
@@ -81,7 +99,8 @@ static_assert(sizeof(gebt_constraint) == 160, "gebt_constraint layout");
 static_assert(sizeof(gebt_mass_element) == 312, "gebt_mass_element layout");
 static_assert(sizeof(gebt_spring_element) == 48, "gebt_spring_element layout");
 static_assert(sizeof(gebt_params) == 96, "gebt_params layout");
-static_assert(sizeof(gebt_beam_input) == 384, "gebt_beam_input layout");
+static_assert(sizeof(gebt_quadrature_point) == 16, "gebt_quadrature_point layout");
+static_assert(sizeof(gebt_beam_input) == 416, "gebt_beam_input layout");
 static_assert(sizeof(gebt_step_result) == 80, "gebt_step_result layout");
 static_assert(alignof(gebt_header) == 8, "gebt_header alignment");
 static_assert(alignof(gebt_vec3) == 8, "gebt_vec3 alignment");
@@ -115,6 +134,14 @@ static_assert(offsetof(gebt_beam_input, root_velocity_sets_acceleration) == 352,
 static_assert(offsetof(gebt_beam_input, ref_twist_s) == 360, "gebt_beam_input.ref_twist_s offset");
 static_assert(offsetof(gebt_beam_input, ref_twist) == 368, "gebt_beam_input.ref_twist offset");
 static_assert(offsetof(gebt_beam_input, n_twist) == 376, "gebt_beam_input.n_twist offset");
+static_assert(offsetof(gebt_beam_input, nodes) == 384, "gebt_beam_input.nodes offset");
+static_assert(offsetof(gebt_beam_input, n_nodes) == 392, "gebt_beam_input.n_nodes offset");
+static_assert(offsetof(gebt_beam_input, quadrature) == 400, "gebt_beam_input.quadrature offset");
+static_assert(offsetof(gebt_beam_input, n_quadrature) == 408,
+              "gebt_beam_input.n_quadrature offset");
+static_assert(offsetof(gebt_quadrature_point, xi) == 0, "gebt_quadrature_point.xi offset");
+static_assert(offsetof(gebt_quadrature_point, weight) == 8,
+              "gebt_quadrature_point.weight offset");
 static_assert(offsetof(gebt_params, dynamic) == 16, "gebt_params.dynamic offset");
 static_assert(offsetof(gebt_params, max_iter) == 56, "gebt_params.max_iter offset");
 static_assert(offsetof(gebt_params, gravity) == 72, "gebt_params.gravity offset");
@@ -269,6 +296,24 @@ Matrix6 ToMatrix6(const gebt_matrix6& value) noexcept {
     return out;
 }
 
+// v1.3 explicit geometry: gebt_node_input and api::NodeInput are layout-compatible (216 B, x0 @0 /
+// u0 @56 / v0 @112 / vd0 @160 / s @208 -- the static_asserts above pin it), so an explicit beam
+// node is a straight field copy: the motion half verbatim plus the caller's element coordinate s.
+gebt::api::NodeInput ToNodeInput(const gebt_node_input& value) noexcept {
+    gebt::api::NodeInput node;
+    node.x0 = ToPose(value.x0);
+    node.u0 = ToPose(value.u0);
+    node.v0 = ToVector6(value.v0);
+    node.vd0 = ToVector6(value.vd0);
+    node.s = value.s;
+    return node;
+}
+
+// v1.3 explicit geometry: one {xi, weight} record -> the facade's std::array<double, 2>.
+std::array<double, 2> ToQuadraturePoint(const gebt_quadrature_point& value) noexcept {
+    return {value.xi, value.weight};
+}
+
 // ---------------------------------------------------------------------------------------------
 // Descriptor validation + application
 // ---------------------------------------------------------------------------------------------
@@ -283,7 +328,7 @@ void RequireHeader(const gebt_header& header, std::size_t required_size, const c
     if (header.struct_size < required_size) {
         char text[192];
         std::snprintf(text, sizeof text,
-                      "%s: struct_size is smaller than the version-1.2 layout (%zu < %zu)", what,
+                      "%s: struct_size is smaller than the version-1.3 layout (%zu < %zu)", what,
                       header.struct_size, required_size);
         throw std::invalid_argument(text);
     }
@@ -310,30 +355,70 @@ void ApplyParams(gebt::api::SolutionBuilder& solution, const gebt_params& params
 
 // Validates the whole descriptor BEFORE touching the builder, then applies it. That keeps
 // gebt_model_add_beam atomic: a rejected descriptor never leaves a half-configured body behind.
+//
+// v1.3: the descriptor selects one of two mutually exclusive geometry paths. Everything BOTH paths
+// use (root boundary condition, stiffness-proportional damping, sections, reference twist) is
+// validated once and applied once; only the geometry fields are mode-specific.
+//
+//   n_nodes == 0   fitted path (v1.0..v1.2 contract, unchanged): ref_s/ref_pts, element_order and
+//                  the quadrature enums are required and validated here, exactly as before.
+//   n_nodes >= 2   explicit geometry: the caller supplies the final node list and quadrature;
+//                  ref_s/ref_pts/n_ref and the fitted-path knobs are ignored. This layer checks
+//                  the POINTER-level contract only and copies the records; the facade re-validates
+//                  the VALUES at Build() (finalize): node s order, NaN/Inf, xi in [-1, 1].
 void ApplyBeamInput(gebt::api::BeamBuilder& beam, const gebt_beam_input& desc) {
-    if (desc.element_order == 0) {
-        throw std::invalid_argument("gebt_beam_input: element_order must be >= 1");
-    }
-    if (desc.quadrature_rule > 1u) {
-        throw std::invalid_argument(
-            "gebt_beam_input: quadrature_rule must be 0 (GaussLegendre) or 1 (GaussLobatto)");
-    }
-    if (desc.quadrature_style > 1u) {
-        throw std::invalid_argument(
-            "gebt_beam_input: quadrature_style must be 0 (Segmented) or 1 (WholeBeam)");
-    }
     if (desc.root_kind > 2u) {
         throw std::invalid_argument(
             "gebt_beam_input: root_kind must be 0 (Free), 1 (Fixed) or 2 (Prescribed)");
     }
-    if (desc.n_ref < 2) {
-        throw std::invalid_argument("gebt_beam_input: at least two reference-axis points are required");
-    }
-    if (desc.ref_s == nullptr) {
-        throw std::invalid_argument("gebt_beam_input: ref_s is NULL");
-    }
-    if (desc.ref_pts == nullptr) {
-        throw std::invalid_argument("gebt_beam_input: ref_pts is NULL");
+
+    // ---- geometry mode selection and its pointer-level contract -------------------------------
+    const bool explicit_geometry = desc.n_nodes != 0u;
+    if (explicit_geometry) {
+        if (desc.n_nodes < 2) {
+            throw std::invalid_argument(
+                "gebt_beam_input: n_nodes must be 0 (fitted) or >= 2 (explicit geometry)");
+        }
+        if (desc.nodes == nullptr) {
+            throw std::invalid_argument("gebt_beam_input: nodes is NULL with n_nodes > 0");
+        }
+        if (desc.n_quadrature == 0) {
+            throw std::invalid_argument(
+                "gebt_beam_input: explicit geometry requires at least one quadrature point");
+        }
+        if (desc.quadrature == nullptr) {
+            throw std::invalid_argument(
+                "gebt_beam_input: quadrature is NULL with n_quadrature > 0");
+        }
+    } else {
+        // Quadrature describes an explicit discretisation; without nodes there is nothing to
+        // integrate it over, so the descriptor is self-inconsistent. (A NULL pointer with
+        // n_quadrature == 0 is harmless and accepted.)
+        if (desc.n_quadrature != 0u) {
+            throw std::invalid_argument(
+                "gebt_beam_input: n_quadrature > 0 requires n_nodes >= 2 (explicit geometry)");
+        }
+        if (desc.element_order == 0) {
+            throw std::invalid_argument("gebt_beam_input: element_order must be >= 1");
+        }
+        if (desc.quadrature_rule > 1u) {
+            throw std::invalid_argument(
+                "gebt_beam_input: quadrature_rule must be 0 (GaussLegendre) or 1 (GaussLobatto)");
+        }
+        if (desc.quadrature_style > 1u) {
+            throw std::invalid_argument(
+                "gebt_beam_input: quadrature_style must be 0 (Segmented) or 1 (WholeBeam)");
+        }
+        if (desc.n_ref < 2) {
+            throw std::invalid_argument(
+                "gebt_beam_input: at least two reference-axis points are required");
+        }
+        if (desc.ref_s == nullptr) {
+            throw std::invalid_argument("gebt_beam_input: ref_s is NULL");
+        }
+        if (desc.ref_pts == nullptr) {
+            throw std::invalid_argument("gebt_beam_input: ref_pts is NULL");
+        }
     }
     if (desc.n_sections == 0) {
         throw std::invalid_argument("gebt_beam_input: at least one section is required");
@@ -342,29 +427,34 @@ void ApplyBeamInput(gebt::api::BeamBuilder& beam, const gebt_beam_input& desc) {
         throw std::invalid_argument("gebt_beam_input: sections is NULL");
     }
     // v1.2 reference twist: this layer only checks the pointers; the station values themselves are
-    // validated by the facade at Build()/finalize (monotonic, in [0, 1], first 0 last 1), exactly
-    // like the reference-axis keypoints above.
+    // validated by the facade at Build()/finalize (monotonic, in [0, 1]), exactly like the
+    // reference-axis keypoints. The twist applies to BOTH geometry paths: it rotates the section
+    // matrices, not the discretisation.
     if (desc.n_twist > 0 && desc.ref_twist_s == nullptr) {
         throw std::invalid_argument("gebt_beam_input: ref_twist_s is NULL with n_twist > 0");
     }
     if (desc.n_twist > 0 && desc.ref_twist == nullptr) {
         throw std::invalid_argument("gebt_beam_input: ref_twist is NULL with n_twist > 0");
     }
-    // Same rules the facade's ValidateBeamInput applies (src/api/internal.cpp:472-520), checked
-    // here so a typo is reported by add_beam rather than at finalize.
-    const std::size_t n_ref = desc.n_ref;
-    for (std::size_t i = 0; i < n_ref; ++i) {
-        const double s = desc.ref_s[i];
-        if (!(s >= 0. && s <= 1.)) {
-            throw std::invalid_argument("gebt_beam_input: ref_s must lie in [0, 1]");
+    // The fitted path's fit inputs are checked here for the same reason as the sections below: a
+    // typo should be reported by add_beam, not at finalize. They do not exist in explicit mode.
+    if (!explicit_geometry) {
+        const std::size_t n_ref = desc.n_ref;
+        for (std::size_t i = 0; i < n_ref; ++i) {
+            const double s = desc.ref_s[i];
+            if (!(s >= 0. && s <= 1.)) {
+                throw std::invalid_argument("gebt_beam_input: ref_s must lie in [0, 1]");
+            }
+            if (i > 0 && s < desc.ref_s[i - 1]) {
+                throw std::invalid_argument("gebt_beam_input: ref_s must be non-decreasing");
+            }
         }
-        if (i > 0 && s < desc.ref_s[i - 1]) {
-            throw std::invalid_argument("gebt_beam_input: ref_s must be non-decreasing");
+        if (desc.ref_s[0] != 0. || desc.ref_s[n_ref - 1] != 1.) {
+            throw std::invalid_argument("gebt_beam_input: ref_s must start at 0 and end at 1");
         }
     }
-    if (desc.ref_s[0] != 0. || desc.ref_s[n_ref - 1] != 1.) {
-        throw std::invalid_argument("gebt_beam_input: ref_s must start at 0 and end at 1");
-    }
+    // Sections exist on both paths, and the facade validates them on both (range + strict order),
+    // so the C layer does the same and reports the problem at add_beam.
     const std::size_t n_sections = desc.n_sections;
     for (std::size_t i = 0; i < n_sections; ++i) {
         const double s = desc.sections[i].s;
@@ -377,10 +467,6 @@ void ApplyBeamInput(gebt::api::BeamBuilder& beam, const gebt_beam_input& desc) {
     }
 
     // ---- from here on only setters that cannot throw are called ----
-    beam.SetElementOrder(desc.element_order);
-    beam.SetQuadratureRule(static_cast<gebt::api::QuadratureRule>(desc.quadrature_rule));
-    beam.SetQuadratureStyle(static_cast<gebt::api::QuadratureStyle>(desc.quadrature_style));
-    beam.SetSectionRefinement(desc.section_refinement);
     beam.SetDampingProperties(ToVector6(desc.mu));
 
     switch (desc.root_kind) {
@@ -394,6 +480,9 @@ void ApplyBeamInput(gebt::api::BeamBuilder& beam, const gebt_beam_input& desc) {
             beam.PrescribeRootMotion(ToPose(desc.root_u));
             break;
     }
+    // Root placement / initial motion belong to the fitted path. In explicit mode the facade
+    // IGNORES them (the nodes carry global coordinates and their own v0/vd0), so storing them here
+    // is harmless and lets both branches read the same descriptor fields.
     beam.SetRootPosition(ToPose(desc.root_position));
     // v1.1: the flag splits the initial-acceleration field; nonzero keeps the v1.0 rigid-body field
     // (centripetal term included), 0 means "the velocity was all the caller gave".
@@ -401,11 +490,33 @@ void ApplyBeamInput(gebt::api::BeamBuilder& beam, const gebt_beam_input& desc) {
                          desc.root_velocity_sets_acceleration != 0u);
     beam.SetRootAcceleration(ToVector6(desc.root_acceleration.v));
 
-    for (std::size_t i = 0; i < n_ref; ++i) {
-        beam.AddRefAxisPoint(desc.ref_s[i], Vector3{desc.ref_pts[3 * i + 0],
-                                                    desc.ref_pts[3 * i + 1],
-                                                    desc.ref_pts[3 * i + 2]});
+    if (explicit_geometry) {
+        // v1.3: verbatim discretisation. api::NodeInput is layout-compatible with gebt_node_input
+        // (including s), so this is a field copy and not a translation.
+        std::vector<gebt::api::NodeInput> nodes;
+        nodes.reserve(desc.n_nodes);
+        for (std::size_t i = 0; i < desc.n_nodes; ++i) {
+            nodes.push_back(ToNodeInput(desc.nodes[i]));
+        }
+        std::vector<std::array<double, 2>> quadrature;
+        quadrature.reserve(desc.n_quadrature);
+        for (std::size_t i = 0; i < desc.n_quadrature; ++i) {
+            quadrature.push_back(ToQuadraturePoint(desc.quadrature[i]));
+        }
+        beam.SetExplicitNodes(std::move(nodes));
+        beam.SetExplicitQuadrature(std::move(quadrature));
+    } else {
+        beam.SetElementOrder(desc.element_order);
+        beam.SetQuadratureRule(static_cast<gebt::api::QuadratureRule>(desc.quadrature_rule));
+        beam.SetQuadratureStyle(static_cast<gebt::api::QuadratureStyle>(desc.quadrature_style));
+        beam.SetSectionRefinement(desc.section_refinement);
+        for (std::size_t i = 0; i < desc.n_ref; ++i) {
+            beam.AddRefAxisPoint(desc.ref_s[i], Vector3{desc.ref_pts[3 * i + 0],
+                                                        desc.ref_pts[3 * i + 1],
+                                                        desc.ref_pts[3 * i + 2]});
+        }
     }
+
     for (std::size_t i = 0; i < n_sections; ++i) {
         const gebt_section& section = desc.sections[i];
         beam.AddSection(section.s, ToMatrix6(section.mass), ToMatrix6(section.stiffness));
@@ -640,8 +751,9 @@ extern "C" gebt_status gebt_model_add_node(gebt_model* model, const gebt_node_in
         return StoreError(model->err, GEBT_INVALID_ARGUMENT, "gebt_model_add_node: NULL desc");
     }
     return Guard(model->err, [&] {
-        // gebt_node_input is a frozen bulk record with no version header. `s` is a beam-node field:
-        // a standalone node has no parametric location, so it is ignored. The facade stores the
+        // gebt_node_input is a frozen bulk record with no version header. `s` is ignored HERE: a
+        // standalone node has no parametric location. (The same record in gebt_beam_input.nodes
+        // IS the element coordinate and is copied through by ToNodeInput.) The facade stores the
         // motion verbatim (no rigid-body decomposition, unlike a beam root).
         gebt::api::NodeInput node;
         node.x0 = ToPose(desc->x0);

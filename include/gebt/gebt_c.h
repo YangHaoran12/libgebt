@@ -1,8 +1,9 @@
 #ifndef GEBT_GEBT_C_H
 #define GEBT_GEBT_C_H
 /* =============================================================================================
- * libgebt C ABI -- version 1.2
- *   beams (with reference twist), standalone nodes, point masses, springs,
+ * libgebt C ABI -- version 1.3
+ *   beams (fitted reference axis or EXPLICIT nodes + quadrature, with reference twist),
+ *   standalone nodes, point masses, springs,
  *   Fixed / Prescribed / RigidJoint / RevoluteJoint / RotationControl / SphericalJoint /
  *   RevoluteJointTorque constraints,
  *   structural (mass / stiffness / damping) matrix export, per-node initial velocity/acceleration
@@ -125,10 +126,18 @@
  * ---------------------------------------------------------------------------------------------
  * VERSIONING / LAYOUT FREEZE
  * ---------------------------------------------------------------------------------------------
- *   GEBT_ABI_VERSION 0x00010002 (ABI v1.2). Descriptor structs start with gebt_header {struct_size,
+ *   GEBT_ABI_VERSION 0x00010003 (ABI v1.3). Descriptor structs start with gebt_header {struct_size,
  *   abi_version}; the CALLER fills both fields with sizeof and GEBT_ABI_VERSION. The library
  *   rejects a descriptor whose abi_version differs or whose struct_size is smaller than the
  *   current version's size. New fields may only be appended at the tail.
+ *
+ *   v1.3 APPENDS to v1.2, it does not renumber anything: gebt_beam_input gains `nodes`, `n_nodes`,
+ *   `quadrature` and `n_quadrature` at offsets 384/392/400/408 (384 -> 416 B), and the new value
+ *   type gebt_quadrature_point {xi, weight} (16 B) is the explicit-geometry quadrature record. A
+ *   non-zero `n_nodes` (>= 2) switches that beam body to EXPLICIT GEOMETRY: the caller supplies
+ *   the final discretisation and the library uses it verbatim instead of fitting a reference
+ *   axis. This mirrors the C++ facade's api::BeamInput::nodes / api::BeamInput::quadrature and
+ *   BeamBuilder::SetExplicitNodes / SetExplicitQuadrature; no function is added or renamed.
  *
  *   v1.2 APPENDS to v1.1, it does not renumber anything: gebt_beam_input gains `ref_twist_s`,
  *   `ref_twist` and `n_twist` at offsets 360/368/376 (360 -> 384 B); gebt_constraint.kind accepts
@@ -141,10 +150,10 @@
  *   (352 -> 360 B) and gebt_constraint gained `control` at offset 152 (152 -> 160 B); two
  *   descriptors (gebt_mass_element, gebt_spring_element) and four entry points were added. The
  *   bulk record type gebt_node_input (216 B), which v1.0 declared but no entry point consumed, is
- *   the input of gebt_model_add_node().
+ *   the input of gebt_model_add_node() and (v1.3) of the explicit beam node list.
  *
- *   A v1.0 or v1.1 caller must be rebuilt against this header: its descriptor structs are smaller
- *   and it reports an older abi_version, which every gebt_*_add_* / gebt_model_set_* /
+ *   A v1.0 / v1.1 / v1.2 caller must be rebuilt against this header: its descriptor structs are
+ *   smaller and it reports an older abi_version, which every gebt_*_add_* / gebt_model_set_* /
  *   gebt_system_step entry point rejects with GEBT_INVALID_ARGUMENT. ABI v1 was never released, so
  *   there is no compatibility burden to carry: recompile against this header.
  *
@@ -169,7 +178,7 @@ extern "C" {
  * ABI version and status codes
  * ------------------------------------------------------------------------------------------- */
 
-#define GEBT_ABI_VERSION 0x00010002u
+#define GEBT_ABI_VERSION 0x00010003u
 
 /** Return the ABI version this library was compiled against: always GEBT_ABI_VERSION. */
 size_t gebt_abi_version(void);
@@ -241,20 +250,24 @@ static __inline double gebt_matrix6_at(const gebt_matrix6* matrix, int row, int 
 }
 
 /**
- * One node of a beam's initial displacement field, and the input of gebt_model_add_node(). 216 B.
+ * One node: the input of gebt_model_add_node() (a STANDALONE node, v1.1) and one record of
+ * gebt_beam_input.nodes (an EXPLICIT beam node, v1.3). 216 B, no gebt_header.
  *
- * As a BEAM record (v1.0 layout) every node was derived from the reference axis, so this struct was
- * declared but unconsumed. As the input of gebt_model_add_node() (v1.1) it describes one STANDALONE
- * node -- a node belonging to no beam element -- with the motion stored verbatim, not derived from a
- * rigid-body field:
+ * The motion half is stored verbatim in both uses -- no rigid-body field is derived from a root,
+ * because a standalone node has no root and an explicit beam node carries the caller's final
+ * discretisation:
  *
  *     x0    reference pose [x, y, z, qw, qx, qy, qz]  (geometry, not state)
  *     u0    initial displacement + rotation relative to x0, w first
  *     v0    initial velocity [vx, vy, vz, wx, wy, wz], global frame
  *     vd0   initial acceleration [ax, ay, az, alpha_x, alpha_y, alpha_z], global frame
- *     s     IGNORED by gebt_model_add_node(): a standalone node has no parametric location. It is
- *           part of the frozen record only because it is meaningful for a beam node, where it is
- *           the node's parametric position in [0, 1].
+ *     s     parametric coordinate, in [0, 1], meaning depends on the use:
+ *             gebt_model_add_node()        IGNORED (a standalone node belongs to no element; set 0)
+ *             gebt_beam_input.nodes        the node's ELEMENT parameter coordinate, xi = 2 s - 1
+ *                                          (the list must be non-decreasing; equal neighbours are
+ *                                          accepted). The C record has always carried it at the
+ *                                          same offset as api::NodeInput::s, which is why the
+ *                                          explicit path can copy the record straight through.
  *
  * A zero-initialised u0 is the identity rotation on input (see api::NodeInput); v0/vd0 are used as
  * given. This record carries NO gebt_header: its layout is frozen (see VERSIONING above).
@@ -264,8 +277,22 @@ typedef struct {
     gebt_pose u0;    /**< @56  initial displacement + rotation, w first */
     double v0[6];    /**< @112 [vx, vy, vz, wx, wy, wz] */
     double vd0[6];   /**< @160 [ax, ay, az, alpha_x, alpha_y, alpha_z] */
-    double s;        /**< @208 parametric location in [0, 1]; ignored by gebt_model_add_node */
+    double s;        /**< @208 standalone node: ignored; explicit beam node: element coordinate in
+                          [0, 1] (xi = 2s - 1), non-decreasing across gebt_beam_input.nodes */
 } gebt_node_input;
+
+/**
+ * One EXPLICIT quadrature point (v1.3): {abscissa in the element domain [-1, 1], weight}. 16 B.
+ *
+ * The element of gebt_beam_input.quadrature, i.e. the C form of api::BeamInput::quadrature's
+ * std::array<double, 2>. The points are used verbatim, in the order given: no GL/GLL generator
+ * runs, nothing is reordered or scaled. This is why a numpy (N, 2) float64 array can be pointed at
+ * directly (see docs/abi_array_layout.md).
+ */
+typedef struct {
+    double xi;     /**< @0 abscissa in [-1, 1] (the element's own coordinate) */
+    double weight; /**< @8 integration weight */
+} gebt_quadrature_point;
 
 /**
  * One node of state output. 264 B. Written by gebt_system_get_node_states().
@@ -299,14 +326,16 @@ typedef struct {
 } gebt_section;
 
 /**
- * One beam body. Describes the reference axis (sparse keypoints are fitted by the library), the
- * reference twist, the sections, the quadrature, stiffness-proportional damping and the root
- * boundary condition. 384 B (v1.2; 360 B in v1.1).
+ * One beam body. Describes either the reference axis (sparse keypoints are fitted by the library)
+ * or an EXPLICIT node/quadrature discretisation (v1.3), plus the reference twist, the sections,
+ * the quadrature rule, stiffness-proportional damping and the root boundary condition.
+ * 416 B (v1.3; 384 B in v1.2, 360 B in v1.1).
  */
 typedef struct {
-    gebt_header h;                /**< @0   struct_size = 384, abi_version = GEBT_ABI_VERSION */
+    gebt_header h;                /**< @0   struct_size = 416, abi_version = GEBT_ABI_VERSION */
 
-    size_t element_order;         /**< @16  spectral order p -> p + 1 nodes; must be >= 1 */
+    size_t element_order;         /**< @16  spectral order p -> p + 1 nodes; must be >= 1
+                                       (fitted path; IGNORED when n_nodes >= 2) */
 
     size_t quadrature_rule;       /**< @24  0 = GaussLegendre, 1 = GaussLobatto */
     size_t quadrature_style;      /**< @32  0 = Segmented, 1 = WholeBeam */
@@ -374,6 +403,58 @@ typedef struct {
     const double* ref_twist_s;    /**< @360 n_twist parametric twist stations; NULL if n_twist == 0 */
     const double* ref_twist;      /**< @368 n_twist twist angles (rad) about the material 1-axis */
     size_t n_twist;               /**< @376 number of twist stations; 0 = no reference twist */
+
+    /**
+     * @384 v1.3: EXPLICIT GEOMETRY. `n_nodes` is the length of `nodes`; the pair switches this
+     * beam body from the fitted path to the explicit one.
+     *
+     *   n_nodes == 0 (and nodes == NULL)  fitted path: ref_s/ref_pts/n_ref define the reference
+     *                                     axis and the library derives the nodes from it.
+     *   n_nodes >= 2                      EXPLICIT path: the caller supplies the final
+     *                                     discretisation. The library does not fit, place, refine
+     *                                     or generate anything:
+     *                                       * every record of `nodes` is used verbatim, motion AND
+     *                                         s (the element parameter coordinate, xi = 2s - 1;
+     *                                         non-decreasing across the list, equal neighbours are
+     *                                         accepted);
+     *                                       * `sections` are used as given, with NO refinement and
+     *                                         NO interpolation. They are already in the final
+     *                                         material frame; if `n_twist > 0` the facade still
+     *                                         rotates each supplied matrix at its own s (the twist
+     *                                         is a section-frame property, not a discretisation
+     *                                         one);
+     *                                       * `quadrature` is used as given, in order, verbatim
+     *                                         (n_quadrature >= 1, every xi in [-1, 1]); no GL/GLL
+     *                                         generator runs;
+     *                                       * `element_order`, `quadrature_rule`,
+     *                                         `quadrature_style`, `section_refinement`, `ref_s`,
+     *                                         `ref_pts` and `n_ref` are IGNORED;
+     *                                       * `root_kind` still applies, to the FIRST explicit node
+     *                                         (root_u is the enforced displacement for Prescribed);
+     *                                       * `root_position`, `root_velocity`,
+     *                                         `root_velocity_sets_acceleration` and
+     *                                         `root_acceleration` are IGNORED: explicit nodes are
+     *                                         already in global coordinates with their own initial
+     *                                         motion.
+     *
+     * n_nodes == 1 is rejected by gebt_model_add_beam() with GEBT_INVALID_ARGUMENT: one node is
+     * not a beam element. In explicit mode `nodes` and `quadrature` must both be non-NULL with
+     * their counts >= 2 and >= 1 respectively; the VALUE validation the facade performs (node s
+     * order, NaN/Inf, xi in [-1, 1], section/twist station ranges) surfaces from
+     * gebt_model_finalize() as GEBT_INVALID_ARGUMENT, exactly like the fitted-path fit/twist
+     * validation. `n_quadrature > 0` with `n_nodes == 0` is rejected by gebt_model_add_beam():
+     * quadrature describes an explicit discretisation, so supplying it on the fitted path is a
+     * self-inconsistent descriptor.
+     *
+     * The arrays are COPIED by gebt_model_add_beam; the caller may free them as soon as the call
+     * returns. Like the fitted path, a body added in explicit mode may still carry a reference
+     * twist, and bodies of both kinds may be mixed in one model.
+     */
+    const gebt_node_input* nodes; /**< @384 n_nodes explicit nodes; NULL if n_nodes == 0 */
+    size_t n_nodes;               /**< @392 explicit node count; >= 2 enables explicit geometry */
+    const gebt_quadrature_point* quadrature; /**< @400 n_quadrature points; required (n_quadrature
+                                                  >= 1) in explicit mode */
+    size_t n_quadrature;          /**< @408 explicit quadrature point count; 0 on the fitted path */
 } gebt_beam_input;
 
 /**
@@ -557,14 +638,25 @@ gebt_status gebt_model_set_gravity(gebt_model* model, const gebt_vec3* gravity);
  * twist stations are validated by the facade exactly like the reference-axis keypoints; this entry
  * point only checks that the two pointers are non-NULL when n_twist > 0.
  *
+ * v1.3: `nodes` + `n_nodes` (>= 2) select EXPLICIT GEOMETRY and `quadrature` + `n_quadrature`
+ * (>= 1) supply the integration rule. The descriptor is then a final discretisation that the
+ * facade copies verbatim instead of fitting: no reference-line fit, no root placement, no section
+ * refinement and no GL/GLL generator (see gebt_beam_input for the full contract). `n_nodes == 0`
+ * keeps the fitted path unchanged. `n_nodes == 1`, a NULL `nodes` with `n_nodes > 0`, a missing
+ * or empty `quadrature` in explicit mode, and `n_quadrature > 0` with `n_nodes == 0` are rejected
+ * here with GEBT_INVALID_ARGUMENT.
+ *
  * @param desc the beam descriptor; h.struct_size = sizeof(gebt_beam_input) and
  *             h.abi_version = GEBT_ABI_VERSION are required.
  * @param body receives the body index (0-based, in add order).
- * @return GEBT_OK, GEBT_INVALID_ARGUMENT (malformed descriptor: element_order 0, < 2 reference
- *         points, no sections, unknown enum value, NULL array pointer, n_twist > 0 with a NULL
- *         ref_twist_s/ref_twist), GEBT_MODEL_FROZEN. A twist station outside [0, 1] or not
- *         strictly ascending is validated by the facade at Build(), i.e. by
- *         gebt_model_finalize() (GEBT_INVALID_ARGUMENT), exactly like the reference-axis fit.
+ * @return GEBT_OK, GEBT_INVALID_ARGUMENT (malformed descriptor: on the fitted path element_order
+ *         0, < 2 reference points, unknown quadrature enum value, NULL array pointer; on the
+ *         explicit path n_nodes 1, NULL nodes/quadrature, n_quadrature 0, quadrature without
+ *         nodes; in both modes no sections, or n_twist > 0 with a NULL ref_twist_s/ref_twist),
+ *         GEBT_MODEL_FROZEN. Value-level input is validated by the facade at Build(), i.e. by
+ *         gebt_model_finalize() (GEBT_INVALID_ARGUMENT): the reference-axis fit, the twist
+ *         stations, and in explicit mode the node s order / NaN / Inf, the xi range and the
+ *         sections.
  */
 gebt_status gebt_model_add_beam(gebt_model* model, const gebt_beam_input* desc,
                                 size_t* body);
@@ -903,7 +995,8 @@ _Static_assert(sizeof(gebt_constraint) == 160, "gebt_constraint must be 160 byte
 _Static_assert(sizeof(gebt_mass_element) == 312, "gebt_mass_element must be 312 bytes");
 _Static_assert(sizeof(gebt_spring_element) == 48, "gebt_spring_element must be 48 bytes");
 _Static_assert(sizeof(gebt_params) == 96, "gebt_params must be 96 bytes");
-_Static_assert(sizeof(gebt_beam_input) == 384, "gebt_beam_input must be 384 bytes");
+_Static_assert(sizeof(gebt_quadrature_point) == 16, "gebt_quadrature_point must be 16 bytes");
+_Static_assert(sizeof(gebt_beam_input) == 416, "gebt_beam_input must be 416 bytes");
 _Static_assert(sizeof(gebt_step_result) == 80, "gebt_step_result must be 80 bytes");
 
 _Static_assert(_Alignof(gebt_header) == 8, "gebt_header alignment");
@@ -912,6 +1005,7 @@ _Static_assert(_Alignof(gebt_node_data) == 8, "gebt_node_data alignment");
 _Static_assert(_Alignof(gebt_constraint) == 8, "gebt_constraint alignment");
 _Static_assert(_Alignof(gebt_mass_element) == 8, "gebt_mass_element alignment");
 _Static_assert(_Alignof(gebt_spring_element) == 8, "gebt_spring_element alignment");
+_Static_assert(_Alignof(gebt_quadrature_point) == 8, "gebt_quadrature_point alignment");
 
 _Static_assert(offsetof(gebt_header, abi_version) == 8, "gebt_header.abi_version offset");
 _Static_assert(offsetof(gebt_node_input, x0) == 0, "gebt_node_input.x0 offset");
@@ -951,6 +1045,14 @@ _Static_assert(offsetof(gebt_beam_input, ref_twist_s) == 360,
                "gebt_beam_input.ref_twist_s offset");
 _Static_assert(offsetof(gebt_beam_input, ref_twist) == 368, "gebt_beam_input.ref_twist offset");
 _Static_assert(offsetof(gebt_beam_input, n_twist) == 376, "gebt_beam_input.n_twist offset");
+_Static_assert(offsetof(gebt_beam_input, nodes) == 384, "gebt_beam_input.nodes offset");
+_Static_assert(offsetof(gebt_beam_input, n_nodes) == 392, "gebt_beam_input.n_nodes offset");
+_Static_assert(offsetof(gebt_beam_input, quadrature) == 400, "gebt_beam_input.quadrature offset");
+_Static_assert(offsetof(gebt_beam_input, n_quadrature) == 408,
+               "gebt_beam_input.n_quadrature offset");
+_Static_assert(offsetof(gebt_quadrature_point, xi) == 0, "gebt_quadrature_point.xi offset");
+_Static_assert(offsetof(gebt_quadrature_point, weight) == 8,
+               "gebt_quadrature_point.weight offset");
 
 _Static_assert(offsetof(gebt_params, dynamic) == 16, "gebt_params.dynamic offset");
 _Static_assert(offsetof(gebt_params, dt) == 24, "gebt_params.dt offset");

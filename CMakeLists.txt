@@ -392,6 +392,15 @@ add_executable(gebt_api_v12 tests/api_v12.cpp)
 target_link_libraries(gebt_api_v12 PRIVATE gebt)
 add_test(NAME api_v12 COMMAND gebt_api_v12)
 
+# v1.3 facade acceptance: the explicit geometry entry point. The caller supplies the final node
+# discretisation and quadrature (the seam a Python/Julia YAML translation hands over), so the
+# builder must skip the reference-line fit / root placement / section refinement / quadrature
+# generator and use the data verbatim. Checked against the fitted entry point, against a hand-built
+# low-level Model, and against a pre-rotated reference-twist model.
+add_executable(gebt_api_explicit tests/api_explicit.cpp)
+target_link_libraries(gebt_api_explicit PRIVATE gebt)
+add_test(NAME api_explicit COMMAND gebt_api_explicit)
+
 # C ABI acceptance tests (include/gebt/gebt_c.h): the same dynamic_composite golden through the C
 # ABI, plus the error-code / handle-semantics contract.
 add_executable(gebt_capi_single_beam tests/capi_single_beam.cpp)
@@ -417,6 +426,14 @@ add_test(NAME capi_elements COMMAND gebt_capi_elements)
 add_executable(gebt_capi_v12 tests/capi_v12.cpp)
 target_link_libraries(gebt_capi_v12 PRIVATE gebt)
 add_test(NAME capi_v12 COMMAND gebt_capi_v12)
+
+# C ABI v1.3 addition: explicit geometry. gebt_beam_input gains nodes/n_nodes and
+# quadrature/n_quadrature (384 -> 416 B) plus the gebt_quadrature_point value type; the test builds
+# the same discretisation through the C ABI and the C++ facade explicit entry point, and through the
+# C ABI explicit and fitted paths, and compares them step by step.
+add_executable(gebt_capi_v13 tests/capi_v13.cpp)
+target_link_libraries(gebt_capi_v13 PRIVATE gebt)
+add_test(NAME capi_v13 COMMAND gebt_capi_v13)
 
 # The C header must compile as plain C11 (it is the only C-facing header in the project, and the
 # project itself is C++-only, so this test is what keeps it honest).

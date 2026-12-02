@@ -468,7 +468,20 @@ Mat6 ToMat6(const Matrix6& m) {
 
 Node MakeStandaloneNode(const NodeInput& input) {
     Node node;
-    node.s = 0.;  // no element, so no parametric location
+    node.s = 0.;  // no element, so no parametric location (input.s is deliberately ignored)
+    node.x0 = ToVec3(input.x0);
+    node.q0 = ToQuat(input.x0);
+    node.u0 = ToVec3(input.u0);
+    node.qu0 = ToQuat(input.u0);
+    node.v0 = ToVec6(input.v0);
+    node.vd0 = ToVec6(input.vd0);
+    return node;
+}
+
+// v1.3 explicit geometry: same conversion, but the caller's element coordinate is KEPT.
+Node MakeExplicitNode(const NodeInput& input) {
+    Node node;
+    node.s = input.s;
     node.x0 = ToVec3(input.x0);
     node.q0 = ToQuat(input.x0);
     node.u0 = ToVec3(input.u0);
@@ -481,28 +494,84 @@ Node MakeStandaloneNode(const NodeInput& input) {
 //------------------------------------------------------------------------------
 // Validation
 //------------------------------------------------------------------------------
-void ValidateBeamInput(const BeamInput& input) {
-    if (input.ref_axis.size() < 2) {
-        throw std::invalid_argument("BeamBuilder: at least two reference-axis points are required");
-    }
-    for (std::size_t i = 0; i < input.ref_axis.size(); ++i) {
-        const double s = input.ref_axis[i].s;
-        if (!(s >= 0. && s <= 1.)) {
-            throw std::invalid_argument("BeamBuilder: reference-axis location " + std::to_string(s) +
-                                        " is outside [0, 1]");
-        }
-        if (i > 0 && s < input.ref_axis[i - 1].s) {
-            throw std::invalid_argument(
-                "BeamBuilder: reference-axis locations must be non-decreasing");
-        }
-    }
-    if (input.ref_axis.front().s != 0. || input.ref_axis.back().s != 1.) {
+namespace {
+
+// Explicit geometry mode (v1.3) is a different input contract, so it gets its own validation. The
+// caller hands over a discretisation that was computed elsewhere; the one thing the library must
+// not do here is guess, so everything the element build depends on is checked up front:
+//   * at least two nodes (a beam element needs a basis of degree >= 1: src/elements/beams.cpp);
+//   * finite numbers only -- a NaN node poisons every residual with no diagnostic;
+//   * non-decreasing s (elements::Beams::Build turns s into the Lagrange grid, so the list must be
+//     ordered. Equal neighbours are accepted because the contract only asks for monotonicity --
+//     the usual, non-degenerate case is strictly increasing);
+//   * a non-empty quadrature with every abscissa in [-1, 1], the element's own domain.
+void ValidateExplicitGeometry(const BeamInput& input) {
+    const auto& nodes = input.nodes;
+    if (nodes.size() < 2) {
         throw std::invalid_argument(
-            "BeamBuilder: the reference axis must start at s = 0 and end at s = 1");
+            "BeamBuilder: explicit geometry requires at least two nodes");
+    }
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        const NodeInput& node = nodes[i];
+        bool finite = std::isfinite(node.s);
+        for (const double value : node.x0) finite = finite && std::isfinite(value);
+        for (const double value : node.u0) finite = finite && std::isfinite(value);
+        for (const double value : node.v0) finite = finite && std::isfinite(value);
+        for (const double value : node.vd0) finite = finite && std::isfinite(value);
+        if (!finite) {
+            throw std::invalid_argument("BeamBuilder: explicit node " + std::to_string(i) +
+                                        " contains a NaN or infinite value");
+        }
+        if (i > 0 && node.s < nodes[i - 1].s) {
+            throw std::invalid_argument(
+                "BeamBuilder: explicit node locations (NodeInput::s) must be non-decreasing");
+        }
     }
 
-    if (input.element_order < 1) {
-        throw std::invalid_argument("BeamBuilder: element order must be at least 1");
+    if (input.quadrature.empty()) {
+        throw std::invalid_argument(
+            "BeamBuilder: explicit geometry requires at least one quadrature point");
+    }
+    for (std::size_t i = 0; i < input.quadrature.size(); ++i) {
+        const double xi = input.quadrature[i][0];
+        // Written as a positive test so a NaN abscissa is rejected too (NaN compares false).
+        if (!(xi >= -1. && xi <= 1.)) {
+            throw std::invalid_argument("BeamBuilder: explicit quadrature point " +
+                                        std::to_string(i) + " has xi = " + std::to_string(xi) +
+                                        ", outside [-1, 1]");
+        }
+    }
+}
+
+}  // namespace
+
+void ValidateBeamInput(const BeamInput& input) {
+    // The two geometry modes are exclusive: non-empty `nodes` selects the explicit path and the
+    // fitted-path fields (ref_axis, element_order) are ignored, exactly as BeamInput documents.
+    if (input.nodes.empty()) {
+        if (input.ref_axis.size() < 2) {
+            throw std::invalid_argument(
+                "BeamBuilder: at least two reference-axis points are required");
+        }
+        for (std::size_t i = 0; i < input.ref_axis.size(); ++i) {
+            const double s = input.ref_axis[i].s;
+            if (!(s >= 0. && s <= 1.)) {
+                throw std::invalid_argument("BeamBuilder: reference-axis location " +
+                                            std::to_string(s) + " is outside [0, 1]");
+            }
+            if (i > 0 && s < input.ref_axis[i - 1].s) {
+                throw std::invalid_argument(
+                    "BeamBuilder: reference-axis locations must be non-decreasing");
+            }
+        }
+        if (input.ref_axis.front().s != 0. || input.ref_axis.back().s != 1.) {
+            throw std::invalid_argument(
+                "BeamBuilder: the reference axis must start at s = 0 and end at s = 1");
+        }
+
+        if (input.element_order < 1) {
+            throw std::invalid_argument("BeamBuilder: element order must be at least 1");
+        }
     }
 
     if (input.sections.empty()) {
@@ -529,6 +598,8 @@ void ValidateBeamInput(const BeamInput& input) {
             throw std::invalid_argument("BeamBuilder: twist locations must be strictly ascending");
         }
     }
+
+    if (!input.nodes.empty()) ValidateExplicitGeometry(input);
 }
 
 void ValidateSolutionInput(const SolutionInput& input) {
@@ -614,7 +685,7 @@ FittedGeometry FitReferenceAxis(const BeamInput& input) {
 }
 
 //------------------------------------------------------------------------------
-// Sections + quadrature
+// Sections + quadrature: the fitted path, then the explicit one
 //------------------------------------------------------------------------------
 SectionQuadrature BuildSectionsAndQuadrature(const BeamInput& input) {
     const TwistInterpolation twist = TwistInterpolation::From(input);
@@ -650,6 +721,32 @@ SectionQuadrature BuildSectionsAndQuadrature(const BeamInput& input) {
                          ? CreateGaussLegendreLobattoQuadrature(section_grid, original_section_grid, order)
                          : CreateGaussLegendreQuadrature(section_grid, original_section_grid, order);
     return out;
+}
+
+// Explicit geometry mode (v1.3). The caller already decided the section grid, so there is no
+// refinement and no interpolation: the list is exactly what was supplied. The reference twist is
+// the one transformation that still applies here, because it belongs to the SECTION FRAME (it
+// rotates M-star and C-star about the material 1-axis) rather than to the discretisation; it is
+// evaluated at each supplied section's own s, like kynema does per refined location
+// (beam.cpp:305-321,379,442). With no twist the matrices are copied through untouched -- no
+// rotation algebra at all -- so an explicit model and a hand-built low-level twin are identical.
+std::vector<BeamSection> BuildExplicitSections(const BeamInput& input) {
+    std::vector<BeamSection> sections;
+    sections.reserve(input.sections.size());
+    if (input.twist.empty()) {
+        for (const SectionInput& section : input.sections) {
+            sections.push_back(
+                BeamSection{section.s, ToMat6(section.mass), ToMat6(section.stiffness)});
+        }
+        return sections;
+    }
+
+    const TwistInterpolation twist = TwistInterpolation::From(input);
+    for (const SectionInput& section : input.sections) {
+        sections.push_back(MakeSection(section.s, ToMat6(section.mass),
+                                       ToMat6(section.stiffness), twist.At(section.s)));
+    }
+    return sections;
 }
 
 //------------------------------------------------------------------------------

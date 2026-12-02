@@ -69,6 +69,18 @@ BeamBuilder& BeamBuilder::ClearSections() {
     return *this;
 }
 
+// v1.3 explicit geometry: both setters REPLACE (the header documents Set* semantics), so a caller
+// can rebuild a discretisation in place. Nothing is validated here -- Build() sees the whole input.
+BeamBuilder& BeamBuilder::SetExplicitNodes(std::vector<NodeInput> nodes) {
+    input_.nodes = std::move(nodes);
+    return *this;
+}
+
+BeamBuilder& BeamBuilder::SetExplicitQuadrature(std::vector<std::array<double, 2>> quadrature) {
+    input_.quadrature = std::move(quadrature);
+    return *this;
+}
+
 BeamBuilder& BeamBuilder::SetDampingProperties(const Vector6& mu) {
     input_.damping = mu;
     return *this;

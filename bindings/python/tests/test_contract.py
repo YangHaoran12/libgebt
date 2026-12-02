@@ -1,11 +1,13 @@
-"""Contract tests for the libgebt Python API (C ABI v1.2).
+"""Contract tests for the libgebt Python API (C ABI v1.3).
 
 Covers the C ABI contract (as far as Python can observe it): ABI version and frozen layout,
 status-code -> exception mapping, model freeze, index/buffer errors, non-convergence semantics,
 independent systems from one model, save/restore, handle lifetime, the constraint kinds and the
 v1.1 additions (standalone nodes, mass/spring elements, RotationControl, the initial-condition
-decomposition flag) plus the v1.2 additions (reference twist, SphericalJoint, RevoluteJointTorque,
-structural matrix export, per-node initial velocity/acceleration).
+decomposition flag), the v1.2 additions (reference twist, SphericalJoint, RevoluteJointTorque,
+structural matrix export, per-node initial velocity/acceleration) and the v1.3 additions
+(explicit geometry: ``add_beam(nodes=..., quadrature=...)``, the 416 B beam descriptor and the
+``gebt_quadrature_point`` value type).
 """
 
 from __future__ import annotations
@@ -26,10 +28,11 @@ FROZEN_SIZES = {
     "Pose": 56,
     "Matrix6": 288,
     "NodeInput": 216,
+    "QuadraturePoint": 16,
     "NodeData": 264,
     "NodeLoads": 48,
     "Section": 600,
-    "BeamInput": 384,
+    "BeamInput": 416,
     "Params": 96,
     "StepResult": 80,
     "Constraint": 160,
@@ -37,7 +40,7 @@ FROZEN_SIZES = {
     "SpringElement": 48,
 }
 
-#: v1.2 field offsets that Python must observe (from include/gebt/gebt_c.h).
+#: v1.2/v1.3 field offsets that Python must observe (from include/gebt/gebt_c.h).
 FROZEN_OFFSETS = {
     "BeamInput": {
         "element_order": 16,
@@ -45,7 +48,13 @@ FROZEN_OFFSETS = {
         "ref_twist_s": 360,
         "ref_twist": 368,
         "n_twist": 376,
+        # v1.3 explicit geometry.
+        "nodes": 384,
+        "n_nodes": 392,
+        "quadrature": 400,
+        "n_quadrature": 408,
     },
+    "QuadraturePoint": {"xi": 0, "weight": 8},
     "Constraint": {"kind": 16, "control": 152},
     "NodeInput": {"x0": 0, "u0": 56, "v0": 112, "vd0": 160, "s": 208},
     "MassElement": {"h": 0, "node": 16, "M_star": 24},
@@ -69,13 +78,13 @@ NODE_FIELD_OFFSETS = {
 
 
 def test_abi_version():
-    assert gebt.ABI_VERSION == gebt.GEBT_ABI_VERSION == 0x00010002
-    assert gebt.abi_version() == 0x00010002
-    assert gebt.__version__ == "1.2"
+    assert gebt.ABI_VERSION == gebt.GEBT_ABI_VERSION == 0x00010003
+    assert gebt.abi_version() == 0x00010003
+    assert gebt.__version__ == "1.3"
 
 
 def test_frozen_layout():
-    """ctypes structs and NODE_DTYPE must match the frozen ABI v1.2 layout in gebt_c.h."""
+    """ctypes structs and NODE_DTYPE must match the frozen ABI v1.3 layout in gebt_c.h."""
     for name, expected in FROZEN_SIZES.items():
         assert ctypes.sizeof(getattr(_capi, name)) == expected, name
     assert ctypes.sizeof(_capi.NodeData) == 264
@@ -1117,3 +1126,207 @@ def test_node_initial_velocity_and_acceleration(beam_model):
         forwarded = simulation.node_states()
         np.testing.assert_array_equal(forwarded[1]["velocity"], [1, 2, 3, 4, 5, 6])
         np.testing.assert_array_equal(forwarded[1]["acceleration"], [6, 5, 4, 3, 2, 1])
+
+
+# ---------------------------------------------------------------------------------------------
+# ABI v1.3: explicit geometry -- caller-supplied nodes + quadrature, used verbatim
+# ---------------------------------------------------------------------------------------------
+#: 5-point Gauss-Lobatto nodes of the degree-4 spectral element, as xi in [-1, 1]
+#: (``gebt::math::GetGllLocations(4)``; the fitted path derives the same element).
+_GLL_XI = (-1.0, -np.sqrt(3.0 / 7.0), 0.0, np.sqrt(3.0 / 7.0), 1.0)
+#: 5-point Gauss-Legendre rule (``gebt::math::GetGlLocations(5)`` / ``GetGlWeights(5)``), which is
+#: exactly what the fitted path generates for two user sections with ``section_refinement = 4``.
+_GL_QUADRATURE = (
+    (-0.90617984593866396, 0.23692688505618908),
+    (-0.53846931010568311, 0.47862867049936647),
+    (0.0, 0.56888888888888889),
+    (0.53846931010568311, 0.47862867049936647),
+    (0.90617984593866396, 0.23692688505618908),
+)
+
+
+def _straight_axis_nodes(length=10.0):
+    """Explicit nodes for a straight beam along +x: GLL positions, identity q0, s = (xi + 1)/2."""
+    return [
+        (
+            0.5 * (xi + 1.0),
+            (length * 0.5 * (xi + 1.0), 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+        )
+        for xi in _GLL_XI
+    ]
+
+
+def _static_tip(make_model, add_standard_beam, explicit):
+    """Tip displacement of the same straight beam under Fz = 100 through one geometry path.
+
+    ``explicit`` selects ``add_beam(nodes=..., quadrature=...)`` (the v1.3 path) instead of
+    ``add_beam(element_order=..., ref_axis=..., ...)`` (the fitted v1.0 path).  Both describe the
+    SAME discretisation: the GLL nodes, the two user sections and the 5-point Gauss-Legendre rule.
+    """
+    mass, stiffness = _beam_sections()
+    model = make_model(dynamic=False, static_load_retries=20, atol=1e-11, rtol=1e-9, max_iter=20)
+    try:
+        if explicit:
+            body = model.add_beam(
+                nodes=_straight_axis_nodes(),
+                quadrature=_GL_QUADRATURE,
+                sections=[(0.0, mass, stiffness), (1.0, mass, stiffness)],
+                damping=np.zeros(6),
+                root="fixed",
+            )
+        else:
+            body = add_standard_beam(model, length=10.0, element_order=4,
+                                     section_refinement=4)
+        assert model.body_node_range(body) == (0, 5)
+        model.finalize()
+        simulation = model.system()
+        try:
+            simulation.set_node_load(model.tip_node(body), [0.0, 0.0, 100.0, 0.0, 0.0, 0.0])
+            assert simulation.step().converged
+            return np.array(simulation.node_states()["displacement"])
+        finally:
+            simulation.close()
+    finally:
+        model.close()
+
+
+def _beam_sections():
+    """The composite section the standard beam fixture uses (material frame, [axial..torsion])."""
+    mass = np.diag([8.538e-2, 8.538e-2, 8.538e-2, 1.4433e-2, 0.4097e-2, 1.0336e-2])
+    stiffness = np.zeros((6, 6))
+    stiffness[0, 0] = 1368.17e3
+    stiffness[1, 1] = 88.56e3
+    stiffness[2, 2] = 38.78e3
+    stiffness[3, 3] = 16.9600e3
+    stiffness[3, 4] = stiffness[4, 3] = 17.6100e3
+    stiffness[3, 5] = stiffness[5, 3] = -0.3510e3
+    stiffness[4, 4] = 59.1200e3
+    stiffness[4, 5] = stiffness[5, 4] = -0.3700e3
+    stiffness[5, 5] = 141.470e3
+    return mass, stiffness
+
+
+def test_explicit_geometry_matches_the_fitted_path(make_model, add_standard_beam):
+    """v1.3: the explicit entry point with the fitted path's own discretisation is a no-op change.
+
+    This is the Python counterpart of ``tests/capi_v13.cpp`` case 2: the same straight beam built
+    from GLL nodes + the 5-point Gauss-Legendre rule must converge to the same state as the fitted
+    model that generates exactly that discretisation (measured difference ~3e-16).
+    """
+    fitted = _static_tip(make_model, add_standard_beam, explicit=False)
+    explicit = _static_tip(make_model, add_standard_beam, explicit=True)
+    assert np.isfinite(fitted).all() and np.isfinite(explicit).all()
+    np.testing.assert_allclose(explicit, fitted, rtol=0.0, atol=1e-12)
+    assert abs(float(explicit[-1, 2])) > 0.1  # the cantilever really deflects
+
+
+def test_explicit_geometry_carries_node_motion(make_model):
+    """v1.3: every field of an explicit node record is used, ``s`` included."""
+    mass, stiffness = _beam_sections()
+    model = make_model(dynamic=True, dt=1e-3, rho_inf=0.0, max_iter=20)
+    try:
+        nodes = [
+            (0.0, (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)),                 # (s, x0)
+            (0.5, (5.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+             (1e-3, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)),                     # (s, x0, u0)
+            (1.0, (10.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+             (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+             (0.1, 0.2, 0.3, 0.4, 0.5, 0.6),                             # v0
+             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),                            # vd0
+        ]
+        body = model.add_beam(
+            nodes=nodes,
+            quadrature=((0.0, 1.0),),
+            sections=[(0.0, mass, stiffness), (1.0, mass, stiffness)],
+            damping=np.zeros(6),
+            root="free",
+        )
+        assert model.body_node_range(body) == (0, 3)
+        model.finalize()
+        simulation = model.system()
+        try:
+            used = getattr(simulation, "node_states")()
+        finally:
+            simulation.close()
+        # The initial state is the given u0 / v0 verbatim (x0 is geometry, not state).
+        np.testing.assert_array_equal(used[1]["displacement"],
+                                      [1e-3, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        np.testing.assert_array_equal(used[1]["velocity"], np.zeros(6))
+        np.testing.assert_array_equal(used[2]["velocity"], [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+        np.testing.assert_array_equal(used[2]["acceleration"], np.zeros(6))
+    finally:
+        model.close()
+
+
+def test_explicit_geometry_validates_its_inputs(make_model):
+    """v1.3: malformed nodes/quadrature are rejected with a clear Python-side ValueError."""
+    mass, stiffness = _beam_sections()
+    sections = [(0.0, mass, stiffness), (1.0, mass, stiffness)]
+    good_nodes = _straight_axis_nodes()
+    good_quadrature = _GL_QUADRATURE
+
+    def attempt(**overrides):
+        model = make_model()
+        kwargs = dict(
+            nodes=good_nodes,
+            quadrature=good_quadrature,
+            sections=sections,
+            damping=np.zeros(6),
+            root="fixed",
+        )
+        kwargs.update(overrides)
+        try:
+            model.add_beam(**kwargs)
+        finally:
+            model.close()
+
+    # One node is not a beam element.
+    with pytest.raises(ValueError, match="at least two nodes"):
+        attempt(nodes=good_nodes[:1])
+    # Node s must be non-decreasing.
+    with pytest.raises(ValueError, match="non-decreasing"):
+        attempt(nodes=[good_nodes[1], good_nodes[0]])
+    # A node item must have 2..5 fields and a 7-value x0.
+    with pytest.raises(ValueError, match="must be"):
+        attempt(nodes=[(0.0,), (1.0,)])
+    with pytest.raises(ValueError, match="x0"):
+        attempt(nodes=[(0.0, (0.0, 0.0, 0.0)), (1.0, (1.0, 0.0, 0.0))])
+    # Quadrature is required, must be a point list and stay inside [-1, 1].
+    with pytest.raises(ValueError, match="quadrature"):
+        attempt(quadrature=None)
+    with pytest.raises(ValueError, match="quadrature"):
+        attempt(quadrature="gauss-legendre")
+    with pytest.raises(ValueError, match=r"outside.*\[-1, 1\]"):
+        attempt(quadrature=[(1.5, 1.0)])
+    with pytest.raises(ValueError, match=r"outside.*\[-1, 1\]"):
+        attempt(quadrature=[(float("nan"), 1.0)])
+    with pytest.raises(ValueError, match="at least one"):
+        attempt(quadrature=[])
+
+    # The fitted path now needs element_order / ref_axis explicitly.
+    with pytest.raises(ValueError, match="element_order"):
+        attempt(nodes=None, ref_axis=[(0.0, (0.0, 0.0, 0.0)), (1.0, (10.0, 0.0, 0.0))],
+                element_order=None)
+    with pytest.raises(ValueError, match="ref_axis"):
+        attempt(nodes=None, element_order=4)
+
+
+def test_quadrature_without_explicit_nodes_is_rejected_by_the_library(
+    make_model, add_standard_beam
+):
+    """v1.3: ``n_nodes == 0 && n_quadrature > 0`` is a self-inconsistent descriptor (C -1).
+
+    The wrapper deliberately does NOT pre-judge this combination: it passes the descriptor to
+    ``gebt_model_add_beam``, whose ``-1`` surfaces as :class:`gebt.GebtInvalidArgumentError` (a
+    ``ValueError``).  That is what the C ABI contract promises, so it is what Python observes.
+    """
+    model = make_model()
+    try:
+        with pytest.raises(gebt.GebtInvalidArgumentError) as info:
+            add_standard_beam(model, quadrature=_GL_QUADRATURE)
+        assert isinstance(info.value, ValueError)
+        message = str(info.value)
+        assert "n_quadrature" in message and "n_nodes" in message
+        assert model.num_nodes == 0  # the rejected body never entered the model
+    finally:
+        model.close()

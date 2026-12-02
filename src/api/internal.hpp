@@ -35,14 +35,22 @@ Vector6 ToVector6(const Vec6& v);
 Mat6 ToMat6(const Matrix6& m);
 
 // Standalone node input -> core Node. x0/u0 are split into the translation and the (normalised)
-// quaternion; v0/vd0 are stored verbatim. `s` stays 0: a standalone node belongs to no element, so
-// it has no parametric location (model/model.hpp:24 documents `s` as "inside its element").
+// quaternion; v0/vd0 are stored verbatim. `s` is forced to 0 even when the caller set it: a
+// standalone node belongs to no element, so it has no parametric location (model/model.hpp:24
+// documents `s` as "inside its element").
 Node MakeStandaloneNode(const NodeInput& input);
+
+// Explicit-geometry node input -> core Node (v1.3). Same conversion as MakeStandaloneNode, except
+// that `s` is KEPT: it is the node's element coordinate, and elements::Beams::Build turns it into
+// the Lagrange basis (node_xi = 2 s - 1), so an explicit beam node with a wrong s is a wrong model.
+Node MakeExplicitNode(const NodeInput& input);
 
 //------------------------------------------------------------------------------
 // Validation. Throws std::invalid_argument (the api/types.hpp error policy) for input that cannot
 // be built: too few keypoints, out-of-range or unsorted locations, no sections, element_order 0,
-// a degenerate (zero-length) reference axis.
+// a degenerate (zero-length) reference axis. In explicit geometry mode (BeamInput::nodes
+// non-empty) it validates that list instead: >= 2 nodes, finite values, non-decreasing s, and a
+// non-empty quadrature with every xi in [-1, 1].
 //------------------------------------------------------------------------------
 void ValidateBeamInput(const BeamInput& input);
 void ValidateSolutionInput(const SolutionInput& input);
@@ -81,6 +89,13 @@ struct SectionQuadrature {
     std::vector<std::array<double, 2>> quadrature;  // {xi, weight}, xi in [-1, 1]
 };
 SectionQuadrature BuildSectionsAndQuadrature(const BeamInput& input);
+
+// Explicit geometry mode (v1.3): the caller already supplied the final sections, so there is no
+// refinement and no interpolation -- only the reference twist (if any) rotates each supplied
+// matrix at its own s, exactly as the fitted path does at every refined location. Twist-empty
+// input is copied through verbatim (no rotation algebra at all), which is what makes an explicit
+// model built here and the same data handed to Model::AddBeamElement bit-identical.
+std::vector<BeamSection> BuildExplicitSections(const BeamInput& input);
 
 //------------------------------------------------------------------------------
 // Root placement (kynema Beam::PositionBladeInSpace):

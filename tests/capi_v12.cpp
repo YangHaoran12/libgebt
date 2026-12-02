@@ -12,8 +12,9 @@
 //                                gebt_system_copy_structural_matrices (two-stage query + fill,
 //                                capacity check, row-major dense n x n block)
 //   5. node initial conditions   gebt_system_set_node_velocity / set_node_acceleration
-//   6. version / sizes / kinds   GEBT_ABI_VERSION == 0x00010002, the frozen v1.2 sizes and the
-//                                accepted kind values (5/6 accepted, 7 rejected)
+//   6. version / sizes / kinds   GEBT_ABI_VERSION == 0x00010003, the frozen v1.3 sizes (v1.2
+//                                sizes plus the v1.3 beam tail) and the accepted kind values
+//                                (5/6 accepted, 7 rejected)
 //
 // The acceptance rule is the one tests/capi_elements.cpp uses: every model is ALSO built through
 // the C++ facade (gebt::api) in this test, both are stepped side by side, and every node's whole
@@ -1052,9 +1053,9 @@ bool RunNodeInitialConditions() {
 // Case 6: version, frozen sizes and the accepted constraint kinds
 // ---------------------------------------------------------------------------------------------
 void RunVersionSizesAndKinds() {
-    Section("case 6: version, v1.2 sizes, kind values");
+    Section("case 6: version, v1.3 sizes, kind values");
     CHECK(gebt_abi_version() == GEBT_ABI_VERSION);
-    CHECK(GEBT_ABI_VERSION == 0x00010002u);
+    CHECK(GEBT_ABI_VERSION == 0x00010003u);
 
     // Frozen sizes (64-bit size_t only; the header pins the same numbers with _Static_assert).
     CHECK(sizeof(gebt_header) == 16);
@@ -1070,7 +1071,7 @@ void RunVersionSizesAndKinds() {
     CHECK(sizeof(gebt_mass_element) == 312);
     CHECK(sizeof(gebt_spring_element) == 48);
     CHECK(sizeof(gebt_params) == 96);
-    CHECK(sizeof(gebt_beam_input) == 384);  // v1.2: 360 -> 384
+    CHECK(sizeof(gebt_beam_input) == 416);  // v1.3: 384 -> 416 (explicit nodes/quadrature)
     CHECK(sizeof(gebt_step_result) == 80);
 
     // v1.2 tail fields of the beam descriptor.

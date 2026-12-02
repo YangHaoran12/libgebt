@@ -436,14 +436,21 @@ def _root_kind(root):
             return 1, None
         if key == "free":
             return 0, None
-        raise ValueError(f"root must be 'fixed', 'free' or ('prescribed', u7), got {root!r}")
+        if key == "prescribed":
+            # "prescribed" without a displacement is the clamped root: an enforced ZERO
+            # displacement, i.e. the identity pose (what BeamBuilder::FixRoot uses).  It is the
+            # natural spelling for the explicit-geometry path, where only the KIND matters.
+            return 2, np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        raise ValueError(
+            f"root must be 'fixed', 'free', 'prescribed' or ('prescribed', u7), got {root!r}"
+        )
     if isinstance(root, int) and not isinstance(root, bool) and root in (0, 1, 2):
         return root, None
     if isinstance(root, (tuple, list)) and len(root) == 2:
         name, value = root
         if isinstance(name, str) and name.strip().lower() == "prescribed":
             return 2, _pose(value, "prescribed root u (7 values: xyz + quaternion)")
-    raise ValueError(f"root must be 'fixed', 'free' or ('prescribed', u7), got {root!r}")
+    raise ValueError(f"root must be 'fixed', 'free', 'prescribed' or ('prescribed', u7), got {root!r}")
 
 
 def _matrix36(value, what: str) -> np.ndarray:
@@ -453,6 +460,133 @@ def _matrix36(value, what: str) -> np.ndarray:
             f"{what} must be a 6x6 matrix or 36 row-major values, got {array.size} values"
         )
     return array.reshape(36)
+
+
+# ---------------------------------------------------------------------------------------------
+# ABI v1.3 explicit geometry: parsing helpers for the node / quadrature arrays
+# ---------------------------------------------------------------------------------------------
+def _looks_like_points(value) -> bool:
+    """True when ``value`` is a sequence of quadrature points, not a rule name/code.
+
+    ``quadrature=`` carries the fitted path's RULE (a string or 0/1) and the explicit path's
+    POINT LIST, so the two uses are told apart by type: anything iterable that is not a
+    ``str``/``int`` is a point list.
+    """
+    return value is not None and not isinstance(value, (str, int))
+
+
+def _quadrature_points(value, what: str = "quadrature") -> list:
+    """Parse ``[(xi, weight), ...]`` into float pairs for ``gebt_quadrature_point[]``."""
+    try:
+        items = list(value)
+    except TypeError:
+        raise ValueError(
+            f"{what} must be a sequence of (xi, weight) points, got {type(value).__name__}"
+        ) from None
+    if not items:
+        raise ValueError(f"{what} must contain at least one (xi, weight) point")
+    points = []
+    for index, item in enumerate(items):
+        try:
+            length = len(item)
+        except TypeError:
+            raise ValueError(
+                f"{what}[{index}] must be (xi, weight), got {item!r}"
+            ) from None
+        if length != 2:
+            raise ValueError(
+                f"{what}[{index}] must be (xi, weight), got {length} elements"
+            )
+        xi = float(item[0])
+        weight = float(item[1])
+        if not (-1.0 <= xi <= 1.0):
+            raise ValueError(
+                f"{what}[{index}] xi = {xi!r} is outside the element domain [-1, 1]"
+            )
+        points.append((xi, weight))
+    return points
+
+
+def _explicit_nodes(value) -> list:
+    """Parse the ``nodes=`` argument into ``(s, x0, u0, v0, vd0)`` records.
+
+    Accepted item shapes, matching what :meth:`Model.add_beam` documents:
+
+    * ``(s, x0_7)``                            -- u0 = identity, v0 = vd0 = 0;
+    * ``(s, x0_7, u0_7)``                      -- v0 = vd0 = 0;
+    * ``(s, x0_7, u0_7, v0_6)``                -- vd0 = 0;
+    * ``(s, x0_7, u0_7, v0_6, vd0_6)``         -- everything given.
+    """
+    try:
+        items = list(value)
+    except TypeError:
+        raise ValueError(
+            "nodes must be a sequence of (s, x0_7[, u0_7[, v0_6[, vd0_6]]]) items, "
+            f"got {type(value).__name__}"
+        ) from None
+    identity = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+    zeros6 = np.zeros(6)
+    records = []
+    for index, item in enumerate(items):
+        try:
+            length = len(item)
+        except TypeError:
+            raise ValueError(
+                f"nodes[{index}] must be (s, x0_7[, u0_7[, v0_6[, vd0_6]]]), got {item!r}"
+            ) from None
+        if length not in (2, 3, 4, 5):
+            raise ValueError(
+                f"nodes[{index}] must be (s, x0_7), (s, x0_7, u0_7), "
+                f"(s, x0_7, u0_7, v0_6) or (s, x0_7, u0_7, v0_6, vd0_6), "
+                f"got {length} elements"
+            )
+        records.append(
+            (
+                float(item[0]),
+                _floats(item[1], 7, f"nodes[{index}] x0"),
+                _floats(item[2], 7, f"nodes[{index}] u0") if length > 2 else identity,
+                _floats(item[3], 6, f"nodes[{index}] v0") if length > 3 else zeros6,
+                _floats(item[4], 6, f"nodes[{index}] vd0") if length > 4 else zeros6,
+            )
+        )
+    if len(records) < 2:
+        raise ValueError(
+            "explicit geometry needs at least two nodes (one node is not a beam element), "
+            f"got {len(records)}"
+        )
+    for index in range(1, len(records)):
+        previous = records[index - 1][0]
+        current = records[index][0]
+        if current < previous:
+            raise ValueError(
+                f"nodes[{index}] s = {current!r} is smaller than nodes[{index - 1}] s = "
+                f"{previous!r}; node s must be non-decreasing"
+            )
+    return records
+
+
+def _node_input_array(records) -> ctypes.Array:
+    """Build the ``gebt_node_input[n]`` AoS array from :func:`_explicit_nodes` records."""
+    array = (_capi.NodeInput * len(records))()
+    for index, (s, x0, u0, v0, vd0) in enumerate(records):
+        node = array[index]
+        for component in range(7):
+            node.x0.p[component] = float(x0[component])
+            node.u0.p[component] = float(u0[component])
+        for component in range(6):
+            node.v0[component] = float(v0[component])
+            node.vd0[component] = float(vd0[component])
+        node.s = float(s)
+    return array
+
+
+def _quadrature_array(points) -> ctypes.Array:
+    """Build the ``gebt_quadrature_point[n]`` array from :func:`_quadrature_points` pairs."""
+    array = (_capi.QuadraturePoint * len(points))()
+    for index, (xi, weight) in enumerate(points):
+        array[index].xi = float(xi)
+        array[index].weight = float(weight)
+    return array
 
 
 # ---------------------------------------------------------------------------------------------
@@ -632,8 +766,8 @@ class Model:
     def add_beam(
         self,
         *,
-        element_order: int,
-        ref_axis,
+        element_order=None,
+        ref_axis=None,
         sections,
         quadrature="gauss-legendre",
         style="whole-beam",
@@ -645,38 +779,65 @@ class Model:
         root_acceleration=None,
         root_velocity_sets_acceleration: bool = True,
         twist=None,
+        nodes=None,
     ) -> int:
         """Append one beam body and return its body index (0-based, in add order).
 
+        Two mutually exclusive geometry paths:
+
+        * **fitted** (``nodes is None``, the v1.0..v1.2 behaviour): ``element_order`` and
+          ``ref_axis`` describe the sparse reference axis, and the library fits the nodes,
+          places the root, refines the sections and generates the quadrature rule;
+        * **explicit** (``nodes`` given, ABI v1.3): the caller supplies the FINAL discretisation
+          -- nodes, sections and quadrature points -- and the library uses it verbatim: no
+          reference-line fit, no root placement, no section refinement and no GL/GLL generator.
+          ``element_order``, ``ref_axis``, ``style`` and ``section_refinement`` are ignored on
+          this path (pass nothing); ``sections``, ``damping``, ``twist`` and ``root`` keep their
+          meaning.
+
         Parameters
         ----------
-        element_order : int
-            Spectral order ``p``; the beam gets ``p + 1`` nodes (``>= 1``).
-        ref_axis : sequence of ``(s, (x, y, z))``
-            Reference-axis keypoints, ``s`` parametric in ``[0, 1]`` (first 0, last 1).  The
-            library fits the sparse keypoints with a cubic spline.
+        element_order : int, optional
+            Fitted path only: spectral order ``p``; the beam gets ``p + 1`` nodes (``>= 1``).
+            Required when ``nodes`` is not given.
+        ref_axis : sequence of ``(s, (x, y, z))``, optional
+            Fitted path only: reference-axis keypoints, ``s`` parametric in ``[0, 1]`` (first 0,
+            last 1).  The library fits the sparse keypoints with a cubic spline.  Required when
+            ``nodes`` is not given.
         sections : sequence of ``(s, mass6, stiffness6)``
-            User sections.  ``mass6``/``stiffness6`` are 6x6 matrices (or 36 row-major
-            doubles) in the material frame, section order
-            ``[axial, shear1, shear2, bend1, bend2, torsion]``.
-        quadrature : str or int
-            ``"gauss-legendre"`` (0) or ``"gauss-lobatto"`` (1).
+            Sections.  ``mass6``/``stiffness6`` are 6x6 matrices (or 36 row-major doubles) in the
+            material frame, section order ``[axial, shear1, shear2, bend1, bend2, torsion]``.
+            On the fitted path they are USER sections (refined/interpolated by the library); on
+            the explicit path they are used as given, with no refinement and no interpolation,
+            and they must already be in the final material frame.
+        quadrature : str, int or sequence, default ``"gauss-legendre"``
+            Its meaning follows the geometry path:
+
+            * fitted: the rule, ``"gauss-legendre"`` (0) or ``"gauss-lobatto"`` (1);
+            * explicit: the sequence of ``(xi, weight)`` quadrature points, used verbatim in the
+              given order.  ``xi`` is the element-domain abscissa in ``[-1, 1]``, ``weight`` the
+              integration weight.  At least one point is required.
         style : str or int
-            ``"segmented"`` (0) or ``"whole-beam"`` (1).
+            Fitted path only: ``"segmented"`` (0) or ``"whole-beam"`` (1).
         section_refinement : int
-            Extra quadrature points between user sections.  ``element_order`` gives the
-            5-point Gauss-Legendre whole-beam rule used by the cross-validation cases.
+            Fitted path only: extra quadrature points between user sections.
         damping : sequence of 6 floats, optional
             Stiffness-proportional damping coefficients ``mu`` (default zeros).
         root : str or tuple
-            ``"fixed"`` (1), ``"free"`` (0) or ``("prescribed", u7)`` (2), where ``u7`` is
-            ``[dx, dy, dz, qw, qx, qy, qz]``.
+            ``"fixed"`` (1), ``"free"`` (0), ``"prescribed"`` (2, identity enforced displacement
+            == clamped) or ``("prescribed", u7)`` (2), where ``u7`` is
+            ``[dx, dy, dz, qw, qx, qy, qz]``.  On the explicit path this still applies, to the
+            FIRST explicit node; ``root_position``/``root_velocity``/``root_acceleration`` are
+            ignored there (the nodes carry their own global motion).
         root_position : 7 floats, optional
-            Whole-beam placement ``[x, y, z, qw, qx, qy, qz]`` (default identity).
+            Fitted path only: whole-beam placement ``[x, y, z, qw, qx, qy, qz]`` (default
+            identity).  Ignored in explicit geometry mode.
         root_velocity, root_acceleration : 6 floats, optional
-            Initial root velocity / acceleration (default zeros).
+            Fitted path only: initial root velocity / acceleration (default zeros).  Ignored in
+            explicit geometry mode.
         root_velocity_sets_acceleration : bool, default True
-            ABI v1.1 initial-condition decomposition flag (C: ``root_velocity_sets_acceleration``).
+            ABI v1.1 initial-condition decomposition flag (C: ``root_velocity_sets_acceleration``);
+            fitted path only (explicit nodes carry their own ``vd0``).
 
             * ``True`` (default: the v1.0 behaviour) - every node's initial acceleration is the
               full rigid-body field ``root_acceleration + alpha x r + w x (w x r)``, i.e. it
@@ -700,6 +861,22 @@ class Model:
             keypoints, that is validated by the library at :meth:`finalize` (a station outside the
             range raises :class:`gebt.GebtInvalidArgumentError`, a ``ValueError``).  The usual
             complete distribution is ``[(0.0, angle), (1.0, angle)]``.
+        nodes : sequence, optional
+            ABI v1.3 explicit geometry.  One item per node, either ``(s, x0_7)``,
+            ``(s, x0_7, u0_7)``, ``(s, x0_7, u0_7, v0_6)`` or
+            ``(s, x0_7, u0_7, v0_6, vd0_6)``:
+
+            * ``s`` -- the node's element parameter coordinate in ``[0, 1]`` (``xi = 2 s - 1``),
+              non-decreasing across the list (equal neighbours are accepted);
+            * ``x0_7 = [x, y, z, qw, qx, qy, qz]`` -- the GLOBAL reference pose (geometry, not
+              state).  The nodes are used exactly as given: no fit, no root placement;
+            * ``u0_7`` -- initial displacement + rotation relative to ``x0``, w first (default
+              identity);
+            * ``v0_6`` / ``vd0_6`` -- initial global velocity / acceleration (default zero).
+
+            At least two nodes are required (one node is not a beam element).  The lists are
+            copied into the model by the C call, so the Python arrays may be released right after
+            :meth:`add_beam` returns.
 
         Returns
         -------
@@ -707,23 +884,58 @@ class Model:
             Body index of the new beam.
         """
         handle = self._require_handle()
-        order = int(element_order)
-        rule = _quadrature_rule(quadrature)
-        quad_style = _quadrature_style(style)
-        refinement = int(section_refinement)
-        if refinement < 0:
-            raise ValueError(f"section_refinement must be >= 0, got {section_refinement}")
+
+        # ---- geometry mode: fitted (nodes is None) or explicit (ABI v1.3) --------------------
+        explicit = nodes is not None
+        node_records = None
+        quad_points = None
+        if explicit:
+            node_records = _explicit_nodes(nodes)
+            if not _looks_like_points(quadrature):
+                raise ValueError(
+                    "explicit geometry (nodes=...) requires quadrature as a sequence of "
+                    f"(xi, weight) points, got {quadrature!r}"
+                )
+            quad_points = _quadrature_points(quadrature)
+            order = len(node_records)  # node count, not the (ignored) spectral order
+            rule = 0
+            quad_style = 0
+            refinement = 0
+        else:
+            if element_order is None:
+                raise ValueError(
+                    "element_order is required unless nodes are given (explicit geometry)"
+                )
+            if ref_axis is None:
+                raise ValueError(
+                    "ref_axis is required unless nodes are given (explicit geometry)"
+                )
+            order = int(element_order)
+            if _looks_like_points(quadrature):
+                # A quadrature POINT LIST without nodes is a self-inconsistent descriptor
+                # (n_quadrature > 0 with n_nodes == 0).  Pass it through so the library reports
+                # the error (C status -1 -> GebtInvalidArgumentError) instead of guessing here.
+                quad_points = _quadrature_points(quadrature)
+                rule = 0
+            else:
+                rule = _quadrature_rule(quadrature)
+            quad_style = _quadrature_style(style)
+            refinement = int(section_refinement)
+            if refinement < 0:
+                raise ValueError(f"section_refinement must be >= 0, got {section_refinement}")
         root_kind, prescribed_root = _root_kind(root)
 
         # Reference axis: keep both buffers alive until the C call returns (the library copies).
+        # In explicit geometry mode this field group is ignored, so there is nothing to parse.
         points = []
-        for index, item in enumerate(ref_axis):
-            if len(item) != 2:
-                raise ValueError(
-                    f"ref_axis[{index}] must be (s, (x, y, z)), got {len(item)} elements"
-                )
-            s, xyz = item
-            points.append((float(s), _floats(xyz, 3, f"ref_axis[{index}] xyz")))
+        if not explicit:
+            for index, item in enumerate(ref_axis):
+                if len(item) != 2:
+                    raise ValueError(
+                        f"ref_axis[{index}] must be (s, (x, y, z)), got {len(item)} elements"
+                    )
+                s, xyz = item
+                points.append((float(s), _floats(xyz, 3, f"ref_axis[{index}] xyz")))
         ref_s = np.array([point[0] for point in points], dtype=np.float64)
         ref_pts = np.empty((len(points), 3), dtype=np.float64)
         for index, point in enumerate(points):
@@ -789,10 +1001,16 @@ class Model:
         beam = _capi.BeamInput()
         beam.h.struct_size = ctypes.sizeof(_capi.BeamInput)
         beam.h.abi_version = _capi.GEBT_ABI_VERSION
-        beam.element_order = order
-        beam.quadrature_rule = rule
-        beam.quadrature_style = quad_style
-        beam.section_refinement = refinement
+        # Fitted-path knobs: written only on the fitted path.  In explicit geometry mode the
+        # library ignores them, so they stay zero (and ref_s/ref_pts/n_ref stay NULL/0).
+        if not explicit:
+            beam.element_order = order
+            beam.quadrature_rule = rule
+            beam.quadrature_style = quad_style
+            beam.section_refinement = refinement
+            beam.ref_s = ref_s.ctypes.data_as(_DOUBLE_P)
+            beam.ref_pts = ref_pts.ctypes.data_as(_DOUBLE_P)
+            beam.n_ref = len(points)
         for i in range(6):
             beam.mu[i] = float(mu[i])
         beam.root_kind = root_kind
@@ -804,9 +1022,6 @@ class Model:
         for i in range(6):
             beam.root_velocity.v[i] = float(root_v[i])
             beam.root_acceleration.v[i] = float(root_vd[i])
-        beam.ref_s = ref_s.ctypes.data_as(_DOUBLE_P)
-        beam.ref_pts = ref_pts.ctypes.data_as(_DOUBLE_P)
-        beam.n_ref = len(points)
         beam.sections = ctypes.cast(section_array, ctypes.POINTER(_capi.Section))
         beam.n_sections = section_count
         # v1.1 explicit flag: the C record has no in-struct initialiser, so 0 (a zero-initialised
@@ -818,10 +1033,26 @@ class Model:
             beam.ref_twist_s = twist_s.ctypes.data_as(_DOUBLE_P)
             beam.ref_twist = twist_angles.ctypes.data_as(_DOUBLE_P)
 
+        # v1.3 explicit geometry arrays.  ``node_array``/``quadrature_array`` are locals, so both
+        # buffers stay alive until gebt_model_add_beam has copied them and returned.
+        node_array = None
+        quadrature_array = None
+        if explicit:
+            node_array = _node_input_array(node_records)
+            beam.nodes = ctypes.cast(node_array, ctypes.POINTER(_capi.NodeInput))
+            beam.n_nodes = len(node_records)
+        if quad_points is not None:
+            quadrature_array = _quadrature_array(quad_points)
+            beam.quadrature = ctypes.cast(
+                quadrature_array, ctypes.POINTER(_capi.QuadraturePoint)
+            )
+            beam.n_quadrature = len(quad_points)
+
         body = ctypes.c_size_t(0)
         status = _capi._lib().gebt_model_add_beam(handle, ctypes.byref(beam), ctypes.byref(body))
         _capi.check_status(status, "gebt_model_add_beam", handle=handle)
-        self._body_node_counts.append(order + 1)  # element_order p -> p + 1 nodes
+        # Fitted: element_order p -> p + 1 nodes.  Explicit: exactly the nodes given.
+        self._body_node_counts.append(order if explicit else order + 1)
         return int(body.value)
 
     def add_node(

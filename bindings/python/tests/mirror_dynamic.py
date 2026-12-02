@@ -56,6 +56,10 @@ step, with the criterion recorded in the golden header (``# tol: rtol=... atol=.
   ``RevoluteJointTorque``; rows also carry the azimuth node velocity and the joint output);
 * :func:`beam_damping_trajectory` -- ``beam_damping.tsv`` (v1.2 ``System.structural_matrices()``
   supplies the eigenproblem whose first mode is the initial velocity; rows are the tip value).
+* :func:`iea15mw_trajectory` -- ``iea15mw.tsv`` (IEA-15-240-RWT blade; ABI v1.3 explicit geometry,
+  sampled every 10 of 1000 steps).  The geometry is read verbatim from
+  ``xval/data/iea15mw_beam.tsv`` by :func:`gebt.read_iea15mw_beam_tsv`, the same file
+  ``tests/xval_iea15mw.cpp`` reads.
 
 The two rotating-beam cases need ``root_velocity_sets_acceleration=False``: the C++ fixture sets
 only the nodal velocities (``v = omega x r``), so every node starts with ``vd0 = 0``.  The default
@@ -63,30 +67,23 @@ only the nodal velocities (``v = omega x r``), so every node starts with ``vd0 =
 velocity and shifts the trajectory by ~2.4e-7; ABI v1.1's velocity-only decomposition is what
 makes the strict golden comparison possible again.
 
-What is still not expressible (``SKIPPED``)
-------------------------------------------
-``xval_iea15mw`` is the one remaining gap, and it is a *discretisation* gap, not an API-kind gap.
-The golden geometry is an 11-node spectral element built from 26 windIO user sections with the
+Why ``xval_iea15mw`` needed ABI v1.3 (explicit geometry)
+--------------------------------------------------------
+The golden blade is an 11-node spectral element built from 26 windIO user sections with the
 2-point-per-segment Gauss-Legendre segmented rule (25 segments -> 50 refined sections and 50
-quadrature points).  The dump stores those 50 refined sections *already twist-rotated* plus the
-50 quadrature points, but neither the 26 untwisted user sections nor the reference-twist
-distribution, and the node ``q0`` values carry no twist (each ``q0`` is exactly the tangent
-rotation: it matches ``TangentTwistToQuaternion(tangent, 0)`` to 7e-14 and its twist component
-about the tangent is identically zero).  ``add_beam`` takes USER sections + a twist distribution
-and re-derives the refinement, so the identical discrete model cannot be rebuilt from the dump:
+quadrature points).  The geometry dump stores the FINAL discretisation kynema's builder produced:
+the 11 nodes *including their element coordinate* ``s``, the 50 refined sections *already
+twist-rotated*, the 50 quadrature points and ``mu``.  It does not store the 26 untwisted user
+sections or the reference-twist distribution, and the node ``q0`` values carry no twist, so the
+old fitted `add_beam(ref_axis=..., sections=..., twist=...)` could not rebuild that discrete model:
+feeding the 50 refined sections back as USER sections gives 49 segments (98 refined/quadrature
+points), and reconstructing the 26 user sections with zero twist is off by 1.8e-4 because the twist
+rotation is missing.
 
-* feeding the 50 refined sections back as user sections gives 49 segments (98 refined/quadrature
-  points with ``section_refinement=1``) -- a different model, measured worst |Delta| = 2.2e-1
-  (1.6e6 x the golden's 1e-9/1e-6 criterion) at step 20;
-* reconstructing the 26 user sections from the inverse 2-point interpolation with zero twist
-  reproduces the quadrature exactly but is still off by 1.8e-4 (8.3e3 x the criterion) at step 10,
-  because the twist rotation is missing.
-
-Recovering the twist from the refined sections is an inverse problem (26 unknown untwisted
-matrices + a piecewise-linear twist distribution against 50 observed matrices) that neither the
-dump nor the binding exposes.  Closing this needs the explicit node/quadrature/section entry point
-(or the untwisted sections + twist distribution in the dump), not a tolerance relaxation; see
-``SKIPPED``.
+ABI v1.3's explicit entry point takes exactly the dumped discretisation -- nodes (with ``s``),
+final sections and quadrature points, all used verbatim -- so the mirror builds the identical model
+and reproduces the C++ trajectory.  There is no ``SKIPPED`` entry left: every ctest case with a
+Python mirror is also a parity candidate.
 """
 
 from __future__ import annotations
@@ -121,6 +118,7 @@ __all__ = [
     "generator_torque_trajectory",
     "beam_damping_trajectory",
     "beam_damping_eigenvector",
+    "iea15mw_trajectory",
     "two_beam_joint_results",
     "bearing_chain_results",
     "hub_multi_blade_results",
@@ -133,6 +131,9 @@ __all__ = [
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
 GOLDEN_DIR = os.path.join(_REPO_ROOT, "xval", "golden")
+DATA_DIR = os.path.join(_REPO_ROOT, "xval", "data")
+#: IEA-15MW blade geometry, dumped by ``xval/kynema/gen_iea15mw.cpp`` (see ``gebt.io``).
+IEA15MW_GEOMETRY = os.path.join(DATA_DIR, "iea15mw_beam.tsv")
 
 # ---------------------------------------------------------------------------------------------
 # Section matrices, copied from the C++ tests (material frame, order
@@ -493,35 +494,11 @@ def check_golden(rows, golden: Golden, label: str = "") -> GoldenMeasurement:
 
 
 #: ctest cases that still cannot be expressed through the public Python API, with the concrete
-#: reason.  ABI v1.2 closed every *capability* gap that used to be listed here: spherical joints
-#: (kind 5), applied joint torque (kind 6 + ``set_constraint_control``), reference twist,
-#: ``System.structural_matrices()`` and the per-node initial velocity/acceleration setters.  The
-#: single entry left is a *discretisation* gap, not a missing constraint kind.
-SKIPPED = {
-    "xval_iea15mw": (
-        "the golden blade is an 11-node spectral element built from 26 windIO USER sections with "
-        "the 2-point-per-segment Gauss-Legendre segmented rule (25 segments -> 50 refined sections "
-        "and 50 quadrature points; tests/xval_iea15mw.cpp reads xval/data/iea15mw_beam.tsv).  The "
-        "dump stores those 50 refined sections ALREADY twist-rotated plus the 50 quadrature "
-        "points, but not the 26 untwisted user sections and not the reference-twist distribution, "
-        "and the node q0 values carry no twist at all (each q0 is exactly the tangent rotation -- "
-        "it matches TangentTwistToQuaternion(tangent, 0) to 7e-14 and its component about the "
-        "tangent is identically 0), so a q0-based twist reconstruction yields a zero "
-        "distribution.  add_beam takes USER sections + a twist distribution and re-derives its "
-        "own segmented refinement, so the identical discrete model cannot be rebuilt from the "
-        "dump: (a) feeding the 50 refined sections back as user sections produces 49 segments "
-        "(98 refined/quadrature points with section_refinement=1), a different model measured at "
-        "worst |Delta| = 2.2e-1 (1.6e6x the 1e-9/1e-6 criterion) by step 20; (b) reconstructing "
-        "the 26 user sections from the inverse 2-point interpolation with zero twist reproduces "
-        "the quadrature exactly but is still off by 1.8e-4 (8.3e3x the criterion) at step 10, "
-        "because the twist rotation is missing.  Recovering the twist from the refined sections "
-        "is an inverse problem (26 unknown untwisted matrices + a piecewise-linear twist "
-        "distribution against 50 observed matrices) that neither the dump nor the binding "
-        "exposes.  Closing it needs the explicit node/quadrature/section entry point (the "
-        "low-level Model::AddBeamElement path the C++ test uses) or the untwisted sections + "
-        "twist distribution in the dump -- not a tolerance relaxation."
-    ),
-}
+#: reason.  ABI v1.3's explicit-geometry entry point closed the last one (``xval_iea15mw``): the
+#: mirror can now hand the library the final node/section/quadrature discretisation instead of the
+#: sparse reference axis the fitted path takes.  The dict is kept (empty) because the parity harness
+#: subtracts it from ``CASES``; a future gap gets one entry here with its recorded reason.
+SKIPPED = {}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1533,6 +1510,65 @@ def revolute_joint_case() -> CaseRun:
 
 
 # ---------------------------------------------------------------------------------------------
+# xval_iea15mw (tests/xval_iea15mw.cpp): VerificationTest.Dynamic_Iea15MwBladeBending.
+#
+# 11-node IEA-15-240-RWT blade, clamped (prescribed, identity) root, Fz = -200 kN on the tip node,
+# dt = 1 ms, rho_inf = 0.4, atol = 1e-10, rtol = 1e-8, 20 Newton iterations, 1000 steps, sampled
+# every 10 steps.  ABI v1.3 explicit geometry: the FINAL discretisation kynema's own BeamBuilder
+# produced is read verbatim from xval/data/iea15mw_beam.tsv (the same file the C++ xval test reads)
+# and handed to `add_beam(nodes=..., sections=..., quadrature=..., damping=mu)`.
+# ---------------------------------------------------------------------------------------------
+IEA15MW_STEPS = 1000
+IEA15MW_SAMPLE = 10
+IEA15MW_DT = 1e-3
+IEA15MW_TIP_FORCE = -200.0e3
+
+_IEA15MW_PARAMS = dict(
+    dynamic=True,
+    dt=IEA15MW_DT,
+    rho_inf=0.4,
+    atol=1e-10,
+    rtol=1e-8,
+    max_iter=20,
+)
+
+
+def iea15mw_trajectory() -> tuple[list, CaseRun]:
+    """Run the ``xval_iea15mw`` case; return ``(per-sample rows, CaseRun)``.
+
+    ``rows`` holds the full ``(11 * 7,)`` displacement/rotation state at every 10th step (100
+    rows), matching the golden's 77 columns; the returned :class:`CaseRun` carries the final
+    accepted state of all 11 nodes after 1000 steps.
+    """
+    golden = load_golden("iea15mw")
+    assert len(golden.steps) == IEA15MW_STEPS // IEA15MW_SAMPLE
+    assert len(golden.columns) == 11 * 7
+    geometry = gebt.read_iea15mw_beam_tsv(IEA15MW_GEOMETRY)
+    model = _new_model(**_IEA15MW_PARAMS)
+    body = model.add_beam(
+        nodes=geometry["nodes"],
+        sections=geometry["sections"],
+        quadrature=geometry["quadrature"],
+        damping=geometry["mu"],
+        root="prescribed",  # identity enforced displacement == the C++ AddPrescribedBC(identity)
+    )
+    rows = []
+    final = None
+    with _finalized_system(model) as system:
+        assert system.num_nodes == geometry["n_nodes"]
+        system.set_node_load(
+            model.tip_node(body), [0.0, 0.0, IEA15MW_TIP_FORCE, 0.0, 0.0, 0.0]
+        )
+        for step_index in range(1, IEA15MW_STEPS + 1):
+            system.step(strict=True)
+            if step_index % IEA15MW_SAMPLE == 0:
+                final = _displacements(system)
+                rows.append(final.reshape(-1))
+    assert final is not None
+    return rows, CaseRun(name="xval_iea15mw", steps=IEA15MW_STEPS, dt=IEA15MW_DT, states=final)
+
+
+# ---------------------------------------------------------------------------------------------
 # The shared contract: ctest name -> zero-argument callable returning a CaseRun.
 # ---------------------------------------------------------------------------------------------
 CASES = {
@@ -1549,6 +1585,7 @@ CASES = {
     "xval_heavy_top_regression": lambda: heavy_top_regression_trajectory()[1],
     "xval_generator_torque": lambda: generator_torque_trajectory()[1],
     "xval_beam_damping": lambda: beam_damping_trajectory()[1],
+    "xval_iea15mw": lambda: iea15mw_trajectory()[1],
     "two_beam_joint": two_beam_joint_case,
     "bearing_chain": bearing_chain_case,
     "hub_multi_blade": hub_multi_blade_case,

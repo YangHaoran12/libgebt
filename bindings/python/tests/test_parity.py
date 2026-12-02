@@ -15,9 +15,11 @@ rotating-beam cases reproduce their goldens strictly (the velocity-only root ini
 ABI v1.2 adds the four cases that used to be skips: ``xval_heavy_top`` and
 ``xval_heavy_top_regression`` (``SphericalJoint`` + ``MassElement`` under gravity),
 ``xval_generator_torque`` (``RevoluteJointTorque``) and ``xval_beam_damping``
-(``System.structural_matrices()`` + ``System.set_node_velocity``).  Only ``xval_iea15mw`` is left,
-as a discretisation gap: the dump carries refined, already-twisted sections but not the user
-sections + twist distribution the high-level builder takes (see ``mirror_dynamic.SKIPPED``).
+(``System.structural_matrices()`` + ``System.set_node_velocity``).  ABI v1.3's explicit-geometry
+entry point (``Model.add_beam(nodes=..., quadrature=...)`` / ``BeamBuilder::SetExplicitNodes`` /
+``SetExplicitQuadrature``) closes the last one, ``xval_iea15mw``: both ends read the final kynema
+discretisation from ``xval/data/iea15mw_beam.tsv`` and hand it over verbatim, so
+``mirror_dynamic.SKIPPED`` is empty and all 23 mirrored cases are parity candidates.
 
 The C++ side is deliberately *not* the low-level ``gebt::Model`` API the ``tests/*.cpp`` drivers
 use: it is the same facade the C ABI (and therefore the Python package) calls, so what this test
@@ -221,6 +223,13 @@ class ParityReport:
             "  `hub_multi_blade`, `revolute_joint`) still materialise their massless nodes as a",
             "  zero-mass, zero-stiffness beam on both sides, and both sides drop those inert rows",
             "  from the printed state.",
+            "- **`xval_iea15mw` runs through the v1.3 explicit-geometry entry point on both",
+            "  sides.**  The final kynema discretisation (11 nodes with their element coordinate,",
+            "  50 refined sections, 50 quadrature points) is read from `xval/data/iea15mw_beam.tsv`",
+            "  on both ends -- Python via `gebt.read_iea15mw_beam_tsv`, C++ via a small parser in",
+            "  `tests/state_dump.cpp` -- and handed to `Model.add_beam(nodes=..., sections=...,",
+            "  quadrature=...)` / `BeamBuilder::SetExplicitNodes` + `SetExplicitQuadrature`, with",
+            "  the same clamped root and tip load.  `steps = 1000`, `dt = 1e-3`.",
             "- **`xval_beam_damping` runs two models on both sides.**  The first (undeformed, any",
             "  dt) supplies the structural matrices for the `K v = lambda M v` eigenproblem; the",
             "  C++ side uses `GetMassMatrix`/`GetStiffnessMatrix` with the reduced 24x24 blocks and",
@@ -243,14 +252,23 @@ class ParityReport:
             "",
             "## Cases with no Python mirror (not parity candidates)",
             "",
-            f"The {len(excluded)} `mirror_dynamic.SKIPPED` case(s) cannot be built through the",
-            "public Python API, so neither side has a CaseRun to compare.  Their recorded reasons:",
-            "",
-            "| case | reason |",
-            "|---|---|",
         ]
-        for name in excluded:
-            lines.append(f"| `{name}` | {self._cell(mirror_dynamic.SKIPPED[name])} |")
+        if excluded:
+            lines.append(
+                f"The {len(excluded)} `mirror_dynamic.SKIPPED` case(s) cannot be built through "
+                "the public Python API, so neither side has a CaseRun to compare.  Their "
+                "recorded reasons:"
+            )
+            lines.append("")
+            lines.append("| case | reason |")
+            lines.append("|---|---|")
+            for name in excluded:
+                lines.append(f"| `{name}` | {self._cell(mirror_dynamic.SKIPPED[name])} |")
+        else:
+            lines.append(
+                "None: every case in `mirror_static.CASES` + `mirror_dynamic.CASES` has a "
+                "Python mirror, so every ctest case with a mirror is also a parity candidate."
+            )
         lines.append("")
         with open(path, "w", encoding="utf-8") as stream:
             stream.write("\n".join(lines))

@@ -5,7 +5,7 @@ C++ public facade (`gebt::api` via `tests/state_dump.cpp`) vs the Python public 
 `bindings/python/tests/test_parity.py`; do not edit by hand.
 
 - dump executable: `build/gebt_state_dump`
-- cases compared: **22** ok, **0** skipped, **0** failed
+- cases compared: **23** ok, **0** skipped, **0** failed
 - case registry: `mirror_static.CASES` + `mirror_dynamic.CASES` minus `mirror_dynamic.SKIPPED`
 - criterion: `steps`, `dt` and the node count must match; every state component
   `[ux, uy, uz, qw, qx, qy, qz]` satisfies `|python - cpp| <= atol + rtol * |cpp|`
@@ -28,6 +28,7 @@ C++ public facade (`gebt::api` via `tests/state_dump.cpp`) vs the Python public 
 | xval_generator_torque | 9 | 10 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_heavy_top | 2 | 10000 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_heavy_top_regression | 2 | 400 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_iea15mw | 11 | 1000 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_mass_force | 1 | 1000 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_massless | 7 | 10 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_precession | 1 | 500 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
@@ -72,6 +73,13 @@ otherwise taken from `<repo>/build/gebt_state_dump`. Each run rewrites this file
   `hub_multi_blade`, `revolute_joint`) still materialise their massless nodes as a
   zero-mass, zero-stiffness beam on both sides, and both sides drop those inert rows
   from the printed state.
+- **`xval_iea15mw` runs through the v1.3 explicit-geometry entry point on both
+  sides.**  The final kynema discretisation (11 nodes with their element coordinate,
+  50 refined sections, 50 quadrature points) is read from `xval/data/iea15mw_beam.tsv`
+  on both ends -- Python via `gebt.read_iea15mw_beam_tsv`, C++ via a small parser in
+  `tests/state_dump.cpp` -- and handed to `Model.add_beam(nodes=..., sections=...,
+  quadrature=...)` / `BeamBuilder::SetExplicitNodes` + `SetExplicitQuadrature`, with
+  the same clamped root and tip load.  `steps = 1000`, `dt = 1e-3`.
 - **`xval_beam_damping` runs two models on both sides.**  The first (undeformed, any
   dt) supplies the structural matrices for the `K v = lambda M v` eigenproblem; the
   C++ side uses `GetMassMatrix`/`GetStiffnessMatrix` with the reduced 24x24 blocks and
@@ -94,9 +102,4 @@ otherwise taken from `<repo>/build/gebt_state_dump`. Each run rewrites this file
 
 ## Cases with no Python mirror (not parity candidates)
 
-The 1 `mirror_dynamic.SKIPPED` case(s) cannot be built through the
-public Python API, so neither side has a CaseRun to compare.  Their recorded reasons:
-
-| case | reason |
-|---|---|
-| `xval_iea15mw` | the golden blade is an 11-node spectral element built from 26 windIO USER sections with the 2-point-per-segment Gauss-Legendre segmented rule (25 segments -> 50 refined sections and 50 quadrature points; tests/xval_iea15mw.cpp reads xval/data/iea15mw_beam.tsv).  The dump stores those 50 refined sections ALREADY twist-rotated plus the 50 quadrature points, but not the 26 untwisted user sections and not the reference-twist distribution, and the node q0 values carry no twist at all (each q0 is exactly the tangent rotation -- it matches TangentTwistToQuaternion(tangent, 0) to 7e-14 and its component about the tangent is identically 0), so a q0-based twist reconstruction yields a zero distribution.  add_beam takes USER sections + a twist distribution and re-derives its own segmented refinement, so the identical discrete model cannot be rebuilt from the dump: (a) feeding the 50 refined sections back as user sections produces 49 segments (98 refined/quadrature points with section_refinement=1), a different model measured at worst \|Delta\| = 2.2e-1 (1.6e6x the 1e-9/1e-6 criterion) by step 20; (b) reconstructing the 26 user sections from the inverse 2-point interpolation with zero twist reproduces the quadrature exactly but is still off by 1.8e-4 (8.3e3x the criterion) at step 10, because the twist rotation is missing.  Recovering the twist from the refined sections is an inverse problem (26 unknown untwisted matrices + a piecewise-linear twist distribution against 50 observed matrices) that neither the dump nor the binding exposes.  Closing it needs the explicit node/quadrature/section entry point (the low-level Model::AddBeamElement path the C++ test uses) or the untwisted sections + twist distribution in the dump -- not a tolerance relaxation. |
+None: every case in `mirror_static.CASES` + `mirror_dynamic.CASES` has a Python mirror, so every ctest case with a mirror is also a parity candidate.

@@ -12,7 +12,12 @@ Object model
   (:meth:`Model.add_mass_element`), axial springs (:meth:`Model.add_spring_element`) and the
   :class:`RotationControl` constraint kind.  ABI v1.2 adds the reference twist array
   (``Model.add_beam(twist=[(s, angle), ...])``), the :class:`SphericalJoint` (3 rows) and
-  :class:`RevoluteJointTorque` (5 rows + torque) constraint kinds.
+  :class:`RevoluteJointTorque` (5 rows + torque) constraint kinds.  ABI v1.3 adds **explicit
+  geometry**: ``Model.add_beam(nodes=[(s, x0_7), ...], quadrature=[(xi, weight), ...])`` hands
+  the library the final discretisation (nodes with their element coordinate, final sections and
+  quadrature points) instead of a sparse reference axis to fit.  Translating an input deck (YAML,
+  TSV, ...) into those arrays is the *caller's* job: the library never parses YAML.  The shared
+  structured-dump reader lives in :mod:`gebt.io` (``gebt.read_iea15mw_beam_tsv``).
 * :class:`System` -- one simulation, a private snapshot of a finalized model.  One model can
   create any number of independent systems.  ABI v1.2 adds ``System.num_system_dofs``,
   :meth:`System.structural_matrices` (dense ``(n, n)`` ``(M, K, C)``), and the per-node initial
@@ -106,8 +111,9 @@ from ._model import (
     StepResult,
     System,
 )
+from .io import read_iea15mw_beam_tsv
 
-__version__ = "1.2"
+__version__ = "1.3"
 
 __all__ = [
     # version / loading
@@ -119,6 +125,8 @@ __all__ = [
     "abi_version",
     "load_library",
     "loaded_library_path",
+    # io
+    "read_iea15mw_beam_tsv",
     # node layout
     "NODE_DTYPE",
     "NODE_COLUMNS",

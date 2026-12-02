@@ -39,8 +39,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -66,6 +69,11 @@ using gebt::api::Vector3;
 using gebt::api::Vector6;
 
 constexpr double kPi = 3.14159265358979323846;  // same double as math.pi / np.pi
+
+// argv[0] of this executable (set in main).  The IEA-15MW case reads xval/data/iea15mw_beam.tsv,
+// and the parity harness may run the dump from any working directory, so the path is resolved
+// relative to the executable as well (build/gebt_state_dump -> <repo>/xval/data).
+std::string g_binary_path;
 
 // ---------------------------------------------------------------------------------------------
 // Section matrices, copied verbatim from the Python mirrors (which copied them from tests/*.cpp).
@@ -1085,6 +1093,111 @@ Dump RunRevoluteJoint() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// xval_iea15mw (tests/xval_iea15mw.cpp): IEA-15-240-RWT blade through the v1.3 EXPLICIT-GEOMETRY
+// entry point.  The final kynema discretisation is read from the same TSV the Python mirror reads
+// (gebt.io.read_iea15mw_beam_tsv: 11 nodes with their element coordinate s, 50 refined/twisted
+// sections, 50 quadrature points, mu = 0) and handed to SetExplicitNodes / SetExplicitQuadrature,
+// so both ends run the identical model instead of each re-deriving it.  Clamped root, Fz = -200 kN
+// on the tip, dt = 1 ms, rho_inf = 0.4, atol/rtol = 1e-10/1e-8, 20 iterations, 1000 steps.
+// ---------------------------------------------------------------------------------------------
+struct Iea15MwGeometry {
+    std::vector<NodeInput> nodes;
+    std::vector<gebt::api::SectionInput> sections;
+    std::vector<std::array<double, 2>> quadrature;
+    Vector6 mu{};
+};
+
+bool LoadIea15MwGeometry(const std::string& path, Iea15MwGeometry& geometry) {
+    std::ifstream stream(path);
+    if (!stream) return false;
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (line.empty()) continue;
+        std::istringstream row(line);
+        if (line[0] == '#') {
+            std::string hash;
+            std::string key;
+            row >> hash >> key;
+            if (key == "mu") {
+                for (double& value : geometry.mu) row >> value;
+            }
+            continue;  // n_nodes / n_sections / n_quad are declarations; the rows are counted
+        }
+        std::string tag;
+        row >> tag;
+        if (tag == "node") {
+            NodeInput node;
+            row >> node.s;
+            for (double& value : node.x0) row >> value;
+            geometry.nodes.push_back(node);
+        } else if (tag == "section") {
+            gebt::api::SectionInput section;
+            row >> section.s;
+            for (auto& matrix_row : section.mass) {
+                for (double& value : matrix_row) row >> value;
+            }
+            for (auto& matrix_row : section.stiffness) {
+                for (double& value : matrix_row) row >> value;
+            }
+            geometry.sections.push_back(section);
+        } else if (tag == "quad") {
+            std::array<double, 2> point{};
+            row >> point[0] >> point[1];
+            geometry.quadrature.push_back(point);
+        } else {
+            return false;
+        }
+    }
+    return geometry.nodes.size() >= 2 && !geometry.sections.empty() &&
+           !geometry.quadrature.empty();
+}
+
+std::string Iea15MwGeometryPath() {
+    std::vector<std::string> candidates;
+    if (const char* data_dir = std::getenv("GEBT_XVAL_DATA_DIR")) {
+        candidates.push_back(std::string{data_dir} + "/iea15mw_beam.tsv");
+    }
+    const std::size_t slash = g_binary_path.find_last_of('/');
+    const std::string binary_dir =
+        slash == std::string::npos ? std::string{"."} : g_binary_path.substr(0, slash);
+    candidates.push_back(binary_dir + "/../xval/data/iea15mw_beam.tsv");
+    candidates.push_back(binary_dir + "/xval/data/iea15mw_beam.tsv");
+    candidates.push_back("xval/data/iea15mw_beam.tsv");
+    candidates.push_back("../xval/data/iea15mw_beam.tsv");
+    for (const std::string& candidate : candidates) {
+        if (std::ifstream{candidate}.good()) return candidate;
+    }
+    std::string message = "xval_iea15mw: cannot find xval/data/iea15mw_beam.tsv; tried:";
+    for (const std::string& candidate : candidates) message += "\n  " + candidate;
+    throw std::runtime_error(message);
+}
+
+Dump RunIea15Mw() {
+    Iea15MwGeometry geometry;
+    const std::string path = Iea15MwGeometryPath();
+    if (!LoadIea15MwGeometry(path, geometry)) {
+        throw std::runtime_error("xval_iea15mw: cannot parse " + path);
+    }
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(1e-3, 0.4, 1e-10, 1e-8, 20));
+    BeamBuilder& beam = builder.Beam(0);
+    // v1.3 explicit geometry: the caller's final discretisation, used verbatim.  The fitted-path
+    // knobs (element order / rule / style / refinement / ref axis) are deliberately NOT set:
+    // explicit mode ignores them, so a valid descriptor must not need them.
+    beam.SetExplicitNodes(geometry.nodes)
+        .SetExplicitQuadrature(geometry.quadrature)
+        .SetDampingProperties(geometry.mu)
+        .FixRoot();  // PrescribedBC with the identity displacement, at the FIRST explicit node
+    for (const gebt::api::SectionInput& section : geometry.sections) {
+        beam.AddSection(section.s, section.mass, section.stiffness);
+    }
+    BeamInterface beam_interface = builder.Build();
+    beam_interface.SetNodeLoad(beam_interface.TipNode(0), Vector6{0., 0., -200.e3, 0., 0., 0.});
+    for (int step = 1; step <= 1000; ++step) RequireStep(beam_interface, "xval_iea15mw");
+    return {"xval_iea15mw", 1000, 1e-3, ReadStates(beam_interface, AllNodeIds(beam_interface))};
+}
+
+// ---------------------------------------------------------------------------------------------
 // Registry and main
 // ---------------------------------------------------------------------------------------------
 struct CaseEntry {
@@ -1111,6 +1224,7 @@ const CaseEntry kCases[] = {
     {"xval_heavy_top_regression", RunHeavyTopRegression},
     {"xval_generator_torque", RunGeneratorTorque},
     {"xval_beam_damping", RunBeamDamping},
+    {"xval_iea15mw", RunIea15Mw},
     {"two_beam_joint", RunTwoBeamJoint},
     {"bearing_chain", RunBearingChain},
     {"hub_multi_blade", RunHubMultiBlade},
@@ -1139,6 +1253,7 @@ void PrintCaseList() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 0 && argv[0] != nullptr) g_binary_path = argv[0];
     if (argc == 2 && std::string(argv[1]) == "--list") {
         PrintCaseList();
         return EXIT_SUCCESS;

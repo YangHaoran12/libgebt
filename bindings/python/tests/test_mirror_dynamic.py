@@ -12,10 +12,10 @@ v1.1 added standalone nodes, mass/spring elements, ``RotationControl`` and the v
 initial state (``add_beam(root_velocity_sets_acceleration=False)``), and ABI v1.2 added the
 ``SphericalJoint`` (``xval_heavy_top``/``xval_heavy_top_regression``), the applied joint torque
 (``xval_generator_torque``), the structural matrix export and the per-node initial velocity
-(``xval_beam_damping``) and the reference twist.  Whatever is still impossible is listed in
-``mirror_dynamic.SKIPPED`` with the missing capability; only ``xval_iea15mw`` remains, and its
-reason is a discretisation gap (refined sections + a twist distribution that the dump does not
-carry), not a missing constraint kind.
+(``xval_beam_damping``) and the reference twist.  ABI v1.3's explicit-geometry entry point
+(``add_beam(nodes=..., quadrature=...)``) closed the last one, ``xval_iea15mw``: its golden is the
+final kynema discretisation (11 nodes with their ``s``, 50 refined/twisted sections, 50 quadrature
+points), which the fitted path cannot rebuild; ``mirror_dynamic.SKIPPED`` is now empty.
 
 Run alone with::
 
@@ -37,7 +37,6 @@ from mirror_dynamic import (
     BEARING_EXPECTED,
     CASES,
     HUB_EXPECTED_TIP_UZ,
-    SKIPPED,
     SPRING_PERIOD,
     TIME_STEP,
     TWO_BEAM_EXPECTED,
@@ -51,6 +50,7 @@ from mirror_dynamic import (
     heavy_top_regression_trajectory,
     heavy_top_trajectory,
     hub_multi_blade_results,
+    iea15mw_trajectory,
     load_golden,
     mass_force_trajectory,
     massless_trajectory,
@@ -80,6 +80,7 @@ EXPECTED_CASE_NODES = {
     "xval_heavy_top_regression": 2,  # same model, fast variant
     "xval_generator_torque": 9,  # six beam nodes, shaft, azimuth, hub (golden column layout)
     "xval_beam_damping": 5,      # clamped 5-node beam
+    "xval_iea15mw": 11,          # 11-node IEA-15MW blade, explicit geometry
     "two_beam_joint": 14,        # 7 + 7
     "bearing_chain": 9,          # base, hinge, seven beam nodes
     "hub_multi_blade": 29,       # hub, then four blades of seven nodes
@@ -100,13 +101,6 @@ def test_case_runs_and_returns_caserun(name):
     assert np.isfinite(run.states).all()
     print(f"\n{name}: steps={run.steps} dt={run.dt} nodes={run.n_nodes}")
     print("  final tip [ux uy uz qw qx qy qz] =", np.array2string(run.tip(), precision=9))
-
-
-@pytest.mark.parametrize("name", sorted(SKIPPED))
-def test_known_infeasible_cases_are_skipped_with_a_reason(name):
-    reason = SKIPPED[name]
-    assert isinstance(reason, str) and reason.strip()
-    pytest.skip(f"{name}: {reason}")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -632,6 +626,31 @@ def test_xval_beam_damping_log_decrement_and_frequency():
     )
     assert relative_zeta <= 4e-4
     assert relative_omega <= 1e-6
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_iea15mw -- tests/xval_iea15mw.cpp (VerificationTest.Dynamic_Iea15MwBladeBending):
+# 11-node IEA-15-240-RWT blade, clamped root, Fz = -200 kN tip load, dt = 1 ms, rho_inf = 0.4,
+# 1000 steps, sampled every 10.  ABI v1.3 explicit geometry: the final kynema discretisation is
+# read verbatim from xval/data/iea15mw_beam.tsv by gebt.read_iea15mw_beam_tsv.
+# ---------------------------------------------------------------------------------------------
+def test_xval_iea15mw_matches_golden():
+    rows, run = iea15mw_trajectory()
+    assert run.steps == 1000
+    assert run.n_nodes == 11
+    assert len(rows) == 100  # one row per 10 steps
+    measurement = _golden_measurement("xval_iea15mw", "iea15mw", rows)
+    # Measure of record (identical to the C++ test's printout): worst |d| = 1.286e-09 and
+    # worst ratio-to-tol = 0.256 at step 550 (uy10), against the golden's atol = 1e-9 /
+    # rtol = 1e-6.  Kept as a regression guard, not as slack the run needs.
+    assert measurement.worst_abs <= 1e-8
+    assert measurement.worst_ratio < 1.0
+    # The clamped root is enforced exactly (prescribed identity) and the tip carries the load.
+    assert run.states.shape == (11, 7)
+    np.testing.assert_allclose(
+        run.states[0], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], atol=1e-14
+    )
+    assert abs(float(run.states[-1][2])) > 1e-2  # uz tip deflection (golden: -2.7e-2)
 
 
 # ---------------------------------------------------------------------------------------------

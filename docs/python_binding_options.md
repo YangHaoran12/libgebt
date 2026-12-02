@@ -30,6 +30,22 @@
 > `bindings/python/README.md` 的 "ABI v1.2 additions" 一节与
 > `bindings/python/tests/PARITY.md`。
 
+> **修订（2026-12-03，Python 包 ABI v1.3）**：Python 侧已同步到 C ABI **v1.3**
+> （`GEBT_ABI_VERSION == 0x00010003`）。新增**显式几何**入口
+> `Model.add_beam(nodes=[...], quadrature=[(xi, weight), ...])`（`nodes` 每条
+> `(s, x0_7)` / `(s, x0_7, u0_7)` / `(s, x0_7, u0_7, v0_6)` / `(s, x0_7, u0_7, v0_6, vd0_6)`，
+> 库逐项照用：不拟合参考线、不做根放置、不精化截面、不生成 GL/GLL 求积点），`root="prescribed"`
+> 作为 identity 强制位移的简写；`_capi.py` 断言 416 B `BeamInput`（`nodes`@384 / `n_nodes`@392 /
+> `quadrature`@400 / `n_quadrature`@408）与 16 B `gebt_quadrature_point`（`xi`@0/`weight`@8）。
+> 新增 `gebt/io.py`（`gebt.read_iea15mw_beam_tsv`）读取
+> `xval/data/iea15mw_beam.tsv`：**YAML→数组的翻译留在 Python，库不解析 YAML**；该 TSV 是
+> kynema builder 导出的结构化数据，C++ xval 测试与 Python 镜像共读同一份。
+> **镜像/parity 已同步完成**：pytest **121 passed / 0 skipped**（IEA 关闭，`SKIPPED` 为空），
+> 14 个 golden 严格复现（IEA 最差 \|Δ\| = 1.286e-9，判据 1e-9/1e-6，ratio 0.256），
+> 23 个静态/动态 parity 算例全部通过、22 个逐位一致（`0.0`）、`xval_beam_damping` 差 1.6e-15；
+> `ctest` 42/42。详见 `bindings/python/README.md` 的 "ABI v1.3 additions" 一节与
+> `bindings/python/tests/PARITY.md`。
+
 **事实基线（2026-11-30 实测）：`bindings/python/gebt.py` 38 行，只有 `CDLL` 查找器（`GEBT_LIB` → `build/libgebt.so` → `find_library("gebt")`，`gebt.py:14-27`），无 C 符号可用；`include/gebt/api/*` 共 1274 行、零实现（`nm -D libgebt.so` 中 `gebt::api` 符号数为 0）；`CMakeLists.txt` 有 `BUILD_SHARED_LIBS`（L16）但**无任何 `install()` 规则**，`project()` 无 `VERSION`（L2），生成的 SONAME 为无版本 `libgebt.so`，并有 81 个 `gebt::` C++ 符号与 Eigen 模板外泄；14 个 `xval/golden/*.tsv` 与 14 个 `tests/xval_*.cpp` 一一对应。
 
 ## 结论
@@ -182,6 +198,34 @@ for node in range(sim.num_nodes):
     sim.set_node_acceleration(node, np.zeros(6))
 ```
 
+ABI v1.3 追加（只加不改；`nodes=None` 时仍是原拟合路径，数值不变）。显式几何把**最终离散**交给库，
+YAML/TSV 等输入格式的翻译由调用方（Python）负责，库本身不解析任何 deck：
+
+```python
+# 显式节点：s∈[0,1]（元素参数坐标 xi=2s-1，非降）、x0_7 全局参考位姿、
+# u0_7 初位移+转动（缺省 identity）、v0_6/vd0_6 初速/初加速度（缺省 0）。
+# 显式模式下 element_order/ref_axis/style/section_refinement/root_position/root_velocity/
+# root_acceleration 全被忽略；root_kind 仍生效（Prescribed -> 首个显式节点）。
+model.add_beam(
+    nodes=[(0.0, (0, 0, 0, 1, 0, 0, 0)),
+           (0.5, (5, 0, 0, 1, 0, 0, 0)),
+           (1.0, (10, 0, 0, 1, 0, 0, 0))],
+    quadrature=[(-0.5773502691896257, 1.0), (0.5773502691896257, 1.0)],  # (xi∈[-1,1], weight) 逐项照用
+    sections=[(0.0, mass, stiffness), (1.0, mass, stiffness)],          # 不再精化/插值
+    damping=np.zeros(6), root="prescribed")                             # identity 强制位移 == clamped
+
+# IEA-15MW 结构 dump：库不解析 YAML；该 TSV 由 kynema builder 导出，C++/Python 共读
+import gebt
+beam = gebt.read_iea15mw_beam_tsv("xval/data/iea15mw_beam.tsv")
+model.add_beam(nodes=beam["nodes"], sections=beam["sections"],
+               quadrature=beam["quadrature"], damping=beam["mu"], root="prescribed")
+```
+
+Python 侧只做基本校验（条目长度、`s` 非降、至少 2 个节点、`xi∈[-1,1]`、attributes 可解析），
+消息清楚；数值级校验（NaN/Inf、截面/扭转站位范围）仍由 `finalize()` 以 -1 报出。
+`quadrature` 给了点列表但 `nodes=None`（`n_nodes==0 && n_quadrature>0`）故意**不在 Python 侧拦截**，
+交给库以 -1 拒绝并映射为 `GebtInvalidArgumentError`（`ValueError`），与 C ABI 契约一致。
+
 **实现状态（2026-12-02，ABI v1.1）**：已在 `bindings/python/gebt/` 实现（`__init__.py` 公开 API、
 `_capi.py` ctypes 结构/加载/异常、`_model.py` Model/System/Simulation），并同步到 C ABI v1.1：
 `_capi.py` 断言 360 B `BeamInput`（`root_velocity_sets_acceleration` @352）、160 B
@@ -201,6 +245,15 @@ for node in range(sim.num_nodes):
 `System.set_node_velocity`/`set_node_acceleration`（`set_constraint_control` 放行 kind 4/6），
 `Simulation` 全部转发；`__init__.py` 导出新类并把 `__version__` 升到 `"1.2"`。
 
+**实现状态（2026-12-03，ABI v1.3）**：`bindings/python/gebt/` 已同步到 C ABI v1.3：`_capi.py`
+版本号 `0x00010003`，断言 416 B `BeamInput`（`nodes`@384 / `n_nodes`@392 / `quadrature`@400 /
+`n_quadrature`@408）与 16 B `QuadraturePoint`（`xi`@0/`weight`@8）；`_model.py` 的 `add_beam`
+增加 `nodes=`/`quadrature=` 两个显式几何入口（`nodes=None` 时行为与 v1.2 完全一致），
+`root="prescribed"` 表示 identity 强制位移；新增 `gebt/io.py` 的
+`read_iea15mw_beam_tsv`（解析 `xval/data/iea15mw_beam.tsv`，校验 `# n_nodes`/`# n_sections`/
+`# n_quad` 声明与行数、缺失文件抛 `FileNotFoundError`），`__init__.py` 导出该函数并把
+`__version__` 升到 `"1.3"`。**库不解析 YAML**：deck→数组的翻译属于绑定/调用方。
+
 **测试状态（2026-12-02，ABI v1.1 镜像/parity 更新后）**：`pytest bindings/python/tests` 全绿
 **92 passed / 5 skipped**。9 条 `xval/*.tsv` 轨迹（`test_mirror_dynamic.py` 的
 `rotating_beam_step_convergence` / `rotating_beam_massless` / `rotating_beam_rotation_control` /
@@ -216,7 +269,8 @@ for node in range(sim.num_nodes):
 只剩 `xval_iea15mw` 一个离散化缺口，见下一段。布局与状态码的权威定义仍是
 `include/gebt/gebt_c.h`；使用/安装说明见 `bindings/python/README.md`。
 
-**测试状态（2026-12-02，ABI v1.2 镜像/parity 同步后）**：`pytest bindings/python/tests` 全绿
+**测试状态（2026-12-02，ABI v1.2 镜像/parity 同步后；v1.3 已关闭其 skip，见下段）**：
+`pytest bindings/python/tests` 全绿
 **114 passed / 1 skipped**。13 条 `xval/*.tsv` 轨迹按 golden 自带判据 `|Δ| ≤ atol + rtol|g|`
 逐步严格复现：既有 9 条（`dynamic_composite`、`rotating_beam_step_convergence`、
 `rotating_beam_massless`、`rotating_beam_rotation_control`、`rotating_beam_compound_rotation`、
@@ -234,7 +288,18 @@ for node in range(sim.num_nodes):
 高层 `add_beam` 只能从 user 截面 + twist 推导自己的分段细化（50 个 user 截面 → 98 个点），
 实测与 golden 最差 \|Δ\| = 2.2e-1（判据 1e-9/1e-6 的 1.6e6 倍），属离散化缺口而非容差问题；
 逐条原因写在 `mirror_dynamic.SKIPPED` 里。布局与状态码的权威定义仍是 `include/gebt/gebt_c.h`；
-使用/安装说明见 `bindings/python/README.md`。`ctest` 保持 **40/40**。
+使用/安装说明见 `bindings/python/README.md`。`ctest` 保持 **42/42**。
+
+**测试状态（2026-12-03，ABI v1.3 镜像/parity 同步后）**：`pytest bindings/python/tests` 全绿
+**121 passed / 0 skipped**。14 条 `xval/*.tsv` 轨迹按 golden 自带判据 `|Δ| ≤ atol + rtol|g|`
+逐步严格复现：v1.2 的 13 条之外新增 `xval_iea15mw`（显式几何；1000 步、每 10 步采样、77 列，
+实测最差 \|Δ\| = **1.286e-9**、worst ratio-to-tol **0.256**（step 550, uy10），与 C++
+`xval_iea15mw` 的打印逐位相同；判据 1e-9/1e-6）。`mirror_dynamic.SKIPPED` 已清空。
+跨语言 parity `test_parity.py` 覆盖 **23** 个静态/动态算例，经 `build/gebt_state_dump`
+（C++ `gebt::api` 门面）对比，22 个逐位一致（**0.0**），`xval_beam_damping` 差 **1.6e-15**；
+`xval_iea15mw` 也在其中：两端都从 `xval/data/iea15mw_beam.tsv` 读同一份最终离散（C++ 端
+`BeamBuilder::SetExplicitNodes`/`SetExplicitQuadrature`，Python 端 `add_beam(nodes=..., ...)`），
+终态逐位一致（0.0）。`ctest` 42/42。详见 `bindings/python/tests/PARITY.md`。
 
 ## ctypes 实现细节（错误/内存/生命周期）
 
@@ -253,7 +318,7 @@ for node in range(sim.num_nodes):
 - **查找顺序**：`GEBT_LIB` → 包内 `_libs/`（相对 `__file__`）→ `<repo>/build/libgebt.so`（开发树）→ `find_library("gebt")` → 找不到时 `ImportError` 并提示构建命令与 `GEBT_LIB`；加载后立刻校验 `gebt_abi_version()`（`restype = ctypes.c_size_t`）的 major 与 Python 侧期望一致（开发树里的旧 `.so` 是最常见的误加载源）。
 - **CI**：Linux GitHub Actions：Release shared 构建 + `ctest`（现有 14 xval 是正确性 gate）→ `cmake --install /tmp/gebt` → **从 install 前缀（而非 build 树）**跑 `pytest` → `pip wheel` 后在干净 venv 安装再跑一遍；macOS arm64 一条；Windows MSVC 可选（C ABI 只用 `stddef.h`/显式 cdecl 即可支持，需 64 位工具链）；导出符号检查；可选 Julia job 用 `ccall((:gebt_abi_version, lib), Csize_t, ())` 证明 ABI 可移植。
 - **pytest 三层**：①契约层（loader 查找顺序、ABI 版本拒绝、状态码→异常类、closed/double-close、`with`）；②数值层（Python 驱动 case，与 `xval/golden/*.tsv` 比对，解析规则同 `xval/golden.hpp`：`#` 元数据顺序无关、`# tol`/`# columns`/`# step_gap`/`# vector`，行数/列数严格对齐且步号按 `step_gap` 递增，四元数按 `q ~ -q` 归一，判据 `|Δ| ≤ atol + rtol|g|`）；③生命周期/性能层（1e4 步 RSS 不增、单次调用 <5 µs、总开销占墙钟 <5%）。
-- **防漂移**：不为 14 个 case 各写第三份工况定义（现状已是 kynema 生成器与 `tests/xval_*.cpp` 各一份，见 `xval/README.md`）；Python 镜像一律照抄 C++ 测试的构造并复用同一批 golden。v1.2 镜像同步后 Python 严格覆盖 **13** 个 golden（含此前 skip 的两个旋转梁用例与 v1.2 新增的四个），跨语言 parity 覆盖 **22** 个静态/动态算例：21 个逐位一致（`0.0`），`xval_beam_damping` 差 1.6e-15（两套特征解）。只剩 `xval_iea15mw` 仍只由 ctest 门禁，原因是离散化缺口（dump 只有已扭转的 refined 截面，缺 user 截面 + 扭转分布），不是 v1.2 能力缺口；原因文本记录在 `mirror_dynamic.SKIPPED`。中期把工况参数抽到 `xval/cases/*.tsv` 由 C++/Python 共读，可把最后一个也纳入 Python 侧。
+- **防漂移**：不为 14 个 case 各写第三份工况定义（现状已是 kynema 生成器与 `tests/xval_*.cpp` 各一份，见 `xval/README.md`）；Python 镜像一律照抄 C++ 测试的构造并复用同一批 golden。v1.3 镜像同步后 Python 严格覆盖 **14** 个 golden（含此前 skip 的两个旋转梁用例、v1.2 新增的四个与 v1.3 显式几何的 `xval_iea15mw`），跨语言 parity 覆盖 **23** 个静态/动态算例：22 个逐位一致（`0.0`），`xval_beam_damping` 差 1.6e-15（两套特征解）；`mirror_dynamic.SKIPPED` 为空。中期把工况参数抽到 `xval/cases/*.tsv` 由 C++/Python 共读，可进一步减少每 case 的构造副本。
 
 ## 与 kynema-fmb 的偏移
 
@@ -266,7 +331,7 @@ for node in range(sim.num_nodes):
 ## 验收清单
 
 1. `gebt_c.h` 以 `gcc -std=c99 -fsyntax-only` 通过，无 C++/Eigen/异常类型；所有入口 `extern "C"` + `GEBT_API` + 内部 `catch(...)`。
-2. `gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（v1.2：0x00010002，`size_t`）；加载器拒绝 major 不匹配的 `.so`；`GEBT_LIB` 指向不存在路径时报错含构建命令。
+2. `gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（v1.3：0x00010003，`size_t`）；加载器拒绝 major 不匹配的 `.so`；`GEBT_LIB` 指向不存在路径时报错含构建命令。
 3. `nm -D --defined-only libgebt.so` 只多出 `gebt_*` 导出，无新增 `gebt::` C++ 符号。
 4. `cmake --install build --prefix /tmp/gebt` 产出 `lib/libgebt.so.0.1.0`+`.so.0`+`.so`、`include/gebt/gebt_c.h`、`lib/cmake/gebt/*.cmake`；从该前缀（非 build 树）`import gebt` 成功。
 5. `pip wheel .` 得到 `py3-none-linux_x86_64`（`auditwheel repair` 后为 `py3-none-manylinux_2_28_x86_64`），内含 `gebt/_libs/libgebt.so.0`，不是 `none-any`；干净 venv 安装后 `pytest` 全绿。

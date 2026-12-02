@@ -242,7 +242,7 @@ gebt_status MakeSingleBeamModel(const gebt_params& params, size_t order, size_t 
 void TestVersionAndLayout() {
     Section("version and frozen layout");
     CHECK(gebt_abi_version() == GEBT_ABI_VERSION);
-    CHECK(GEBT_ABI_VERSION == 0x00010002u);  // ABI v1.2
+    CHECK(GEBT_ABI_VERSION == 0x00010003u);  // ABI v1.3
     CHECK(sizeof(gebt_header) == 16);
     CHECK(sizeof(gebt_vec3) == 24);
     CHECK(sizeof(gebt_vec6) == 48);
@@ -256,7 +256,8 @@ void TestVersionAndLayout() {
     CHECK(sizeof(gebt_mass_element) == 312);
     CHECK(sizeof(gebt_spring_element) == 48);
     CHECK(sizeof(gebt_params) == 96);
-    CHECK(sizeof(gebt_beam_input) == 384);  // v1.2: 360 -> 384 (twist arrays)
+    CHECK(sizeof(gebt_quadrature_point) == 16);  // v1.3: the explicit quadrature record
+    CHECK(sizeof(gebt_beam_input) == 416);  // v1.3: 384 -> 416 (explicit nodes/quadrature)
     CHECK(sizeof(gebt_step_result) == 80);
     CHECK(offsetof(gebt_node_data, id) == 0);
     CHECK(offsetof(gebt_node_data, loads) == 216);
@@ -266,6 +267,12 @@ void TestVersionAndLayout() {
     CHECK(offsetof(gebt_beam_input, ref_twist_s) == 360);
     CHECK(offsetof(gebt_beam_input, ref_twist) == 368);
     CHECK(offsetof(gebt_beam_input, n_twist) == 376);
+    CHECK(offsetof(gebt_beam_input, nodes) == 384);
+    CHECK(offsetof(gebt_beam_input, n_nodes) == 392);
+    CHECK(offsetof(gebt_beam_input, quadrature) == 400);
+    CHECK(offsetof(gebt_beam_input, n_quadrature) == 408);
+    CHECK(offsetof(gebt_quadrature_point, xi) == 0);
+    CHECK(offsetof(gebt_quadrature_point, weight) == 8);
     CHECK(offsetof(gebt_section, stiffness) == 312);
     CHECK(offsetof(gebt_constraint, prescribed_q) == 120);
     CHECK(offsetof(gebt_constraint, control) == 152);
@@ -390,10 +397,24 @@ void TestErrorCodesAndFreeze() {
         size_t body = 0;
         CHECK(gebt_model_add_beam(model.handle, &beam.desc, &body) == GEBT_INVALID_ARGUMENT);
     }
-    // v1.2 rejects an older caller instead of mis-reading its smaller descriptor: both the ABI
+    // v1.3 rejects an older caller instead of mis-reading its smaller descriptor: both the ABI
     // version and struct_size are validated (v1 was never released, so this is the whole migration
-    // story -- rebuild against the v1.2 header). A v1.1 caller reports 0x00010001 and a 360-byte
-    // gebt_beam_input; both are rejected.
+    // story -- rebuild against the v1.3 header). A v1.2 caller reports 0x00010002 and a 384-byte
+    // gebt_beam_input, a v1.1 caller 0x00010001 and 360 B; all are rejected.
+    {
+        StraightBeam beam(10., 4, 1, IdentityPose());
+        beam.desc.h.abi_version = 0x00010002u;  // the v1.2 ABI version, 416-byte struct
+        size_t body = 0;
+        CHECK(gebt_model_add_beam(model.handle, &beam.desc, &body) == GEBT_INVALID_ARGUMENT);
+        CHECK(std::strstr(ModelError(model.handle).c_str(), "abi_version") != nullptr);
+    }
+    {
+        StraightBeam beam(10., 4, 1, IdentityPose());
+        beam.desc.h.struct_size = 384;  // the v1.2 gebt_beam_input size
+        size_t body = 0;
+        CHECK(gebt_model_add_beam(model.handle, &beam.desc, &body) == GEBT_INVALID_ARGUMENT);
+        CHECK(std::strstr(ModelError(model.handle).c_str(), "struct_size") != nullptr);
+    }
     {
         StraightBeam beam(10., 4, 1, IdentityPose());
         beam.desc.h.abi_version = 0x00010001u;  // the v1.1 ABI version

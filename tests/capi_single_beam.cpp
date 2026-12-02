@@ -91,11 +91,11 @@ gebt_params MakeParams() {
 }  // namespace
 
 int main() {
-    // ---- the v1.2 ABI this test is compiled against -----------------------------------------
-    if (gebt_abi_version() != GEBT_ABI_VERSION || GEBT_ABI_VERSION != 0x00010002u) {
+    // ---- the v1.3 ABI this test is compiled against -----------------------------------------
+    if (gebt_abi_version() != GEBT_ABI_VERSION || GEBT_ABI_VERSION != 0x00010003u) {
         return Fail("unexpected GEBT_ABI_VERSION");
     }
-    if (sizeof(gebt_beam_input) != 384u || sizeof(gebt_constraint) != 160u ||
+    if (sizeof(gebt_beam_input) != 416u || sizeof(gebt_constraint) != 160u ||
         sizeof(gebt_mass_element) != 312u || sizeof(gebt_spring_element) != 48u) {
         return Fail("unexpected descriptor sizes");
     }

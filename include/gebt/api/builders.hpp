@@ -28,6 +28,7 @@
 //           ever writes RotateMatrix6.
 //   TRAP 3  static load bisection. Not here -- it lives in BeamInterface::Step(), driven by
 //           SolutionInput::static_load_retries.
+#include <array>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -155,6 +156,51 @@ public:
 
     /// @brief Removes all sections. kynema-fmb counterpart: ClearSections (beam_builder.hpp:149).
     BeamBuilder& ClearSections();
+
+    //---- explicit geometry (v1.3) ---------------------------------------------------------------
+
+    /**
+     * @brief Switches this beam to EXPLICIT GEOMETRY MODE: the caller supplies the final node
+     * discretisation instead of reference-axis keypoints.
+     *
+     * THIS IS THE UPPER-LAYER ENTRY POINT. The fitted path above is for a caller who thinks in
+     * "a beam from here to there": it fits the keypoints, derives q0 from the tangent, refines the
+     * sections and generates the quadrature. A Python/Julia layer that has already translated a
+     * YAML deck (or an external tool's output) into a final discretisation must be able to pass
+     * that result through unchanged -- the library does not parse YAML and must not silently
+     * re-discretise what the caller computed.
+     *
+     * In explicit mode:
+     *   * every node is used verbatim, including NodeInput::s (the element coordinate); the
+     *     reference-line fit and the root placement are both skipped, so RootInput::position,
+     *     RootInput::velocity and RootInput::acceleration are IGNORED;
+     *   * SetExplicitQuadrature() is REQUIRED (there is no default rule);
+     *   * sections are used as given, with no refinement/interpolation; an AddRefAxisTwist()
+     *     distribution is still applied to each supplied section matrix at its own s;
+     *   * SetElementOrder / AddRefAxisPoint / SetQuadratureRule / SetQuadratureStyle /
+     *     SetSectionRefinement are ignored;
+     *   * FixRoot() / PrescribeRootMotion() still add the root PrescribedBC, at the FIRST explicit
+     *     node.
+     *
+     * By default (no explicit nodes) the beam uses the fitted path. See BeamInput::nodes for the
+     * full contract, including the validation Build() performs: >= 2 nodes, non-decreasing
+     * NodeInput::s, no NaN/Inf, and a non-empty quadrature with every xi in [-1, 1].
+     *
+     * @param nodes the final node list, in increasing s along the reference axis
+     */
+    BeamBuilder& SetExplicitNodes(std::vector<NodeInput> nodes);
+
+    /**
+     * @brief Sets the explicit quadrature points {xi in [-1, 1], weight}.
+     *
+     * REPLACES (does not append). Required when SetExplicitNodes() was given a non-empty list; the
+     * points are stored and handed to the element verbatim, with no GL/GLL generator and no
+     * reordering. Ignored on the fitted path.
+     *
+     * @throws std::invalid_argument at Build() if empty or if any xi is outside [-1, 1] while the
+     * beam is in explicit geometry mode.
+     */
+    BeamBuilder& SetExplicitQuadrature(std::vector<std::array<double, 2>> quadrature);
 
     //---- damping ---------------------------------------------------------------------------------
 
@@ -346,7 +392,8 @@ public:
      *
      * The node may be referenced by AddConstraint, AddMassElement and AddSpringElement just like a
      * beam node. Nothing about it is fitted or defaulted -- x0, u0, v0 and vd0 are stored as given
-     * (see NodeInput).
+     * (see NodeInput). NodeInput::s is ignored: a standalone node belongs to no element and is
+     * stored with s = 0.
      *
      * NUMBERING: standalone nodes come FIRST. Build() creates them before any beam node, so the
      * ids are 0 .. NodeCount()-1 in the order this method was called, and the beam nodes follow.
@@ -395,13 +442,19 @@ public:
                                        double undeformed_length);
 
     /**
-     * @brief Builds the whole model: fits every reference line, derives every node orientation,
-     * rotates every section matrix for the reference twist, numbers dofs, builds the CSR pattern,
-     * builds the element views, initialises the state and sets up the solver.
+     * @brief Builds the whole model: fits every reference line (or uses the explicit one),
+     * derives every node orientation, rotates every section matrix for the reference twist,
+     * numbers dofs, builds the CSR pattern, builds the element views, initialises the state and
+     * sets up the solver.
      *
      * Build order, which fixes every global id: the standalone nodes first (in AddNode order),
      * then the beam bodies in Beam(body) order; the mass and spring elements are attached once all
      * nodes exist, right before Finalize().
+     *
+     * A beam configured through SetExplicitNodes() skips the reference-line fit, the root
+     * placement and the quadrature/section-refinement generators: its nodes, sections and
+     * quadrature are used as supplied (see BeamInput::nodes). Everything else -- numbering, the
+     * root PrescribedBC, elements, state -- is identical to the fitted path.
      *
      * This is the single call that absorbs the three-call ritual every libgebt test currently
      * performs by hand:

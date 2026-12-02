@@ -167,28 +167,64 @@ BeamInterface InterfaceBuilder::Build() const {
         const BeamInput& input = beams_[body].Input();
         internal::ValidateBeamInput(input);
 
-        // 1) Reference-line fit: node positions, unit tangents, q0 from the tangent.
-        const auto geometry = internal::FitReferenceAxis(input);
-
-        // 2) Refined section matrices (reference twist applied here) + the quadrature that
-        //    integrates them.
-        auto section_quadrature = internal::BuildSectionsAndQuadrature(input);
-
-        // 3) Nodes, then the initial position/orientation and velocity/acceleration.
-        std::vector<Node> body_nodes;
-        body_nodes.reserve(geometry.node_xi.size());
-        for (std::size_t i = 0; i < geometry.node_xi.size(); ++i) {
-            Node node;
-            node.s = 0.5 * (geometry.node_xi[i] + 1.);
-            node.x0 = geometry.positions[i];
-            node.q0 = geometry.q0[i];
-            body_nodes.push_back(node);
-        }
-        internal::PositionBodyInSpace(input.root, body_nodes);
+        // v1.3: two geometry entry points. A NON-EMPTY node list selects explicit geometry: the
+        // caller (typically a Python/Julia layer that translated a YAML deck or an external tool's
+        // output) has already computed the final discretisation, so the library must not
+        // re-derive it -- no reference-line fit, no tangent-derived q0, no root placement, no
+        // section refinement and no GL/GLL generator. Everything after this block -- node
+        // numbering, element assembly, the root PrescribedBC and the state -- is shared with the
+        // fitted path.
+        const bool explicit_geometry = !input.nodes.empty();
 
         BodyData body_data;
         body_data.body_id = body;
-        body_data.node_xi = geometry.node_xi;
+        std::vector<Node> body_nodes;
+        std::vector<BeamSection> sections;
+        std::vector<std::array<double, 2>> quadrature;
+
+        if (explicit_geometry) {
+            // Nodes verbatim, including NodeInput::s (the element coordinate).
+            body_nodes.reserve(input.nodes.size());
+            body_data.node_xi.reserve(input.nodes.size());
+            for (const NodeInput& node_input : input.nodes) {
+                body_nodes.push_back(internal::MakeExplicitNode(node_input));
+                body_data.node_xi.push_back((2. * node_input.s) - 1.);
+            }
+
+            // Sections as given; a reference twist is still applied to each supplied matrix at its
+            // own s, because that rotation belongs to the section frame, not to the discretisation.
+            sections = internal::BuildExplicitSections(input);
+
+            // Quadrature as given (validated: non-empty, every xi in [-1, 1]).
+            quadrature = input.quadrature;
+
+            // RootInput::position / velocity / acceleration are deliberately NOT applied: explicit
+            // nodes already carry their global coordinates and their own initial motion. The root
+            // PrescribedBC below still applies, at the first explicit node.
+        } else {
+            // 1) Reference-line fit: node positions, unit tangents, q0 from the tangent.
+            const auto geometry = internal::FitReferenceAxis(input);
+
+            // 2) Refined section matrices (reference twist applied here) + the quadrature that
+            //    integrates them.
+            auto section_quadrature = internal::BuildSectionsAndQuadrature(input);
+
+            // 3) Nodes, then the initial position/orientation and velocity/acceleration.
+            body_nodes.reserve(geometry.node_xi.size());
+            for (std::size_t i = 0; i < geometry.node_xi.size(); ++i) {
+                Node node;
+                node.s = 0.5 * (geometry.node_xi[i] + 1.);
+                node.x0 = geometry.positions[i];
+                node.q0 = geometry.q0[i];
+                body_nodes.push_back(node);
+            }
+            internal::PositionBodyInSpace(input.root, body_nodes);
+
+            body_data.node_xi = geometry.node_xi;
+            sections = std::move(section_quadrature.sections);
+            quadrature = std::move(section_quadrature.quadrature);
+        }
+
         body_data.node_ids.reserve(body_nodes.size());
         for (const Node& node : body_nodes) {
             const auto id = impl->model.AddNode(node);
@@ -196,15 +232,15 @@ BeamInterface InterfaceBuilder::Build() const {
             body_data.node_ids.push_back(id);
         }
 
-        // 4) The beam element: the fit's node numbering, the refined sections, the quadrature and
-        //    the stiffness-proportional damping.
+        // 4) The beam element: the node numbering, the sections, the quadrature and the
+        //    stiffness-proportional damping.
         BeamElement element;
         element.node_ids.reserve(body_data.node_ids.size());
         for (const auto id : body_data.node_ids) {
             element.node_ids.push_back(static_cast<std::uint32_t>(id));
         }
-        element.sections = std::move(section_quadrature.sections);
-        element.quadrature = std::move(section_quadrature.quadrature);
+        element.sections = std::move(sections);
+        element.quadrature = std::move(quadrature);
         element.mu = input.damping;
         const auto root_node = element.node_ids.front();
         impl->model.AddBeamElement(element);

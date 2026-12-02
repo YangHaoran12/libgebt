@@ -2,7 +2,7 @@
 
 This module owns everything layout-related:
 
-* the ctypes structs and the frozen ABI v1.2 sizes (asserted at import time);
+* the ctypes structs and the frozen ABI v1.3 sizes (asserted at import time);
 * :data:`NODE_DTYPE`, the numpy structured dtype that matches ``gebt_node_data`` (264 B);
 * the shared-library loader (``GEBT_LIB`` -> package ``_libs/`` -> repo ``build/`` ->
   ``find_library``);
@@ -40,6 +40,7 @@ __all__ = [
     "NODE_FIELD_ACCELERATION",
     "NODE_FIELD_LOADS",
     "NODE_FIELDS",
+    "QuadraturePoint",
     "GebtError",
     "GebtInvalidArgumentError",
     "GebtRangeError",
@@ -58,7 +59,7 @@ __all__ = [
 # ---------------------------------------------------------------------------------------------
 # Version, status codes and error-message size (frozen by include/gebt/gebt_c.h)
 # ---------------------------------------------------------------------------------------------
-GEBT_ABI_VERSION = 0x00010002
+GEBT_ABI_VERSION = 0x00010003
 ABI_VERSION = GEBT_ABI_VERSION  # convenience alias
 _ABI_MAJOR = (GEBT_ABI_VERSION >> 16) & 0xFFFF
 GEBT_ERROR_MESSAGE_MAX = 1024
@@ -196,6 +197,9 @@ class NodeInput(ctypes.Structure):
 
     216 B.  As a **standalone** node (ABI v1.1) ``x0``/``u0``/``v0``/``vd0`` are stored verbatim
     (no rigid-body decomposition) and ``s`` is ignored; the record carries no version header.
+    As one record of ``gebt_beam_input.nodes`` (ABI v1.3 explicit geometry) every field is used
+    verbatim, ``s`` included: it is the node's element parameter coordinate in ``[0, 1]``
+    (``xi = 2 s - 1``), non-decreasing across the array.
     """
 
     _fields_ = [
@@ -204,6 +208,21 @@ class NodeInput(ctypes.Structure):
         ("v0", ctypes.c_double * 6),
         ("vd0", ctypes.c_double * 6),
         ("s", ctypes.c_double),
+    ]
+
+
+class QuadraturePoint(ctypes.Structure):
+    """One explicit quadrature point (ABI v1.3). 16 B.
+
+    The element of ``gebt_beam_input.quadrature``: ``xi`` is the abscissa in the element domain
+    ``[-1, 1]`` and ``weight`` the integration weight.  A C-contiguous ``(N, 2)`` float64 numpy
+    array has the same layout (``xi = points[:, 0]``, ``weight = points[:, 1]``), so it can be
+    pointed at directly.
+    """
+
+    _fields_ = [
+        ("xi", ctypes.c_double),
+        ("weight", ctypes.c_double),
     ]
 
 
@@ -238,7 +257,14 @@ class Section(ctypes.Structure):
 
 
 class BeamInput(ctypes.Structure):
-    """One beam body descriptor. 384 B (v1.2: +``ref_twist_s``/``ref_twist``/``n_twist``)."""
+    """One beam body descriptor. 416 B.
+
+    ABI v1.2 appended ``ref_twist_s``/``ref_twist``/``n_twist`` (360 -> 384 B) and ABI v1.3
+    appended the explicit-geometry fields ``nodes``/``n_nodes``/``quadrature``/``n_quadrature``
+    (384 -> 416 B).  ``n_nodes >= 2`` selects explicit geometry: the caller supplies the final
+    node list (``s`` included), the final sections and the quadrature points, and the library
+    uses them verbatim.
+    """
 
     _fields_ = [
         ("h", Header),
@@ -268,6 +294,18 @@ class BeamInput(ctypes.Structure):
         ("ref_twist_s", ctypes.POINTER(ctypes.c_double)),
         ("ref_twist", ctypes.POINTER(ctypes.c_double)),
         ("n_twist", ctypes.c_size_t),
+        # v1.3: explicit geometry.  ``n_nodes >= 2`` switches this body from the fitted path to
+        # the explicit one: the ``n_nodes`` records of ``nodes`` (AoS ``NodeInput``, ``s``
+        # included) and the ``n_quadrature`` records of ``quadrature`` (``xi`` in [-1, 1]) are
+        # copied and used verbatim; ``element_order``/``quadrature_rule``/``quadrature_style``/
+        # ``section_refinement``/``ref_s``/``ref_pts``/``n_ref`` are ignored.  ``n_nodes == 0``
+        # (and ``nodes`` NULL) keeps the fitted path; ``n_quadrature > 0`` on that path is
+        # rejected by ``gebt_model_add_beam``.  ``root_kind`` still applies (Prescribed -> the
+        # first explicit node).
+        ("nodes", ctypes.POINTER(NodeInput)),
+        ("n_nodes", ctypes.c_size_t),
+        ("quadrature", ctypes.POINTER(QuadraturePoint)),
+        ("n_quadrature", ctypes.c_size_t),
     ]
 
 
@@ -375,7 +413,7 @@ def _require_offset(ctype, field: str, expected: int) -> None:
 
 
 def _check_layout() -> None:
-    """Pin the frozen ABI v1.2 layout at import time (no library needed)."""
+    """Pin the frozen ABI v1.3 layout at import time (no library needed)."""
     for ctype, expected in (
         (Header, 16),
         (Vec3, 24),
@@ -383,10 +421,11 @@ def _check_layout() -> None:
         (Pose, 56),
         (Matrix6, 288),
         (NodeInput, 216),
+        (QuadraturePoint, 16),
         (NodeData, 264),
         (NodeLoads, 48),
         (Section, 600),
-        (BeamInput, 384),
+        (BeamInput, 416),
         (Params, 96),
         (StepResult, 80),
         (Constraint, 160),
@@ -400,6 +439,8 @@ def _check_layout() -> None:
         (NodeInput, "v0", 112),
         (NodeInput, "vd0", 160),
         (NodeInput, "s", 208),
+        (QuadraturePoint, "xi", 0),
+        (QuadraturePoint, "weight", 8),
         (NodeData, "id", 0),
         (NodeData, "position", 8),
         (NodeData, "displacement", 64),
@@ -421,6 +462,10 @@ def _check_layout() -> None:
         (BeamInput, "ref_twist_s", 360),
         (BeamInput, "ref_twist", 368),
         (BeamInput, "n_twist", 376),
+        (BeamInput, "nodes", 384),
+        (BeamInput, "n_nodes", 392),
+        (BeamInput, "quadrature", 400),
+        (BeamInput, "n_quadrature", 408),
         (Params, "dynamic", 16),
         (Params, "dt", 24),
         (Params, "gravity", 72),
@@ -709,7 +754,7 @@ def loaded_library_path():
 
 
 def abi_version() -> int:
-    """Return the C ABI version reported by the loaded library (``0x00010002`` for v1.2)."""
+    """Return the C ABI version reported by the loaded library (``0x00010003`` for v1.3)."""
     return int(_lib().gebt_abi_version())
 
 

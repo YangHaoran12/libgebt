@@ -8,6 +8,7 @@
 //
 // Lifecycle: value semantics. Construct -> let a builder fill it -> builder consumes it. The
 // struct never outlives the Build() call and holds no reference to anything.
+#include <array>
 #include <cstddef>
 #include <vector>
 
@@ -100,15 +101,22 @@ struct RootInput {
 
     /// Initial/reference position and orientation of the whole beam: translate+rotate the fitted
     /// reference line in space, applied AFTER the fit. [x, y, z, qw, qx, qy, qz].
+    ///
+    /// IGNORED in explicit geometry mode (BeamInput::nodes non-empty): those nodes are already in
+    /// global coordinates, so there is no fitted line to place.
     Pose position{0., 0., 0., 1., 0., 0., 0.};
 
     /// Initial translational/rotational velocity [vx, vy, vz, wx, wy, wz].
+    /// IGNORED in explicit geometry mode: each node carries its own v0.
     Vector6 velocity{0., 0., 0., 0., 0., 0.};
 
     /// Initial translational/rotational acceleration [ax, ay, az, alpha_x, alpha_y, alpha_z].
+    /// IGNORED in explicit geometry mode: each node carries its own vd0.
     Vector6 acceleration{0., 0., 0., 0., 0., 0.};
 
     /// Prescribed root displacement used when `prescribe` is true. Identity == clamped.
+    ///
+    /// Still meaningful in explicit geometry mode, where it applies to the FIRST explicit node.
     Pose prescribed_displacement{0., 0., 0., 1., 0., 0., 0.};
 
     /// WHETHER `velocity` ALSO SETS THE INITIAL ACCELERATION of the rigid-body field.
@@ -132,6 +140,62 @@ struct RootInput {
     /// still adds the tangential alpha x r term, and with the default acceleration == 0 the whole
     /// vd0 is exactly zero.
     bool velocity_sets_acceleration{true};
+};
+
+//------------------------------------------------------------------------------
+// Nodes: standalone nodes (v1.1) and explicit beam nodes (v1.3)
+//------------------------------------------------------------------------------
+
+/// One node: a STANDALONE node (InterfaceBuilder::AddNode) or one node of an explicitly
+/// discretised beam (BeamInput::nodes, v1.3).
+///
+/// AS A STANDALONE NODE it belongs to no beam element. It is the node-side half of the
+/// mass/spring/rotation-control features, and it is also useful on its own for a hub node, a
+/// support point, or an extra node a constraint is attached to.
+///
+/// NUMBERING: standalone nodes are numbered FIRST, in the order InterfaceBuilder::AddNode was
+/// called, i.e. 0 .. NodeCount()-1; the beam nodes follow in body order. InterfaceBuilder::AddNode
+/// returns that final id at call time, so an id can be stored and used before Build() runs.
+/// Each standalone node costs a full 6 dofs (all components active), like a beam node.
+///
+/// The initial motion is given PER NODE, not as a rigid-body field: unlike a beam root there is no
+/// implied rotation about a common point, so v0/vd0 are stored verbatim.
+///
+/// AS AN EXPLICIT BEAM NODE (BeamInput::nodes non-empty) every field is used verbatim, including
+/// `s`, and the builder performs no fit: the caller has already decided where the nodes are, how
+/// they are oriented, and which parametric location each one carries.
+///
+/// LAYOUT: this struct is exactly the C ABI's `gebt_node_input` (216 B, offsets x0 0 / u0 56 /
+/// v0 112 / vd0 160 / s 208). The `s` field was appended in v1.3 for that reason -- the C record
+/// always had it, and a C caller could hand a gebt_node_input straight to the explicit geometry
+/// path with no translation of the motion half.
+struct NodeInput {
+    /// Reference pose [x, y, z, qw, qx, qy, qz]. Default-constructed is all-zero, which the
+    /// conversion treats as the identity quaternion (types.hpp: [w, x, y, z], scalar first).
+    Pose x0{};
+
+    /// Initial displacement/rotation relative to x0: [ux, uy, uz, qw, qx, qy, qz].
+    Pose u0{};
+
+    /// Initial velocity [vx, vy, vz, wx, wy, wz], global frame.
+    Vector6 v0{};
+
+    /// Initial acceleration [ax, ay, az, alpha_x, alpha_y, alpha_z], global frame.
+    Vector6 vd0{};
+
+    /// Parametric location inside the beam element, in [0, 1] (the element coordinate is
+    /// xi = 2 s - 1). This is gebt::Node::s (model/model.hpp:24) and what
+    /// elements::Beams::Build turns into the Lagrange basis of the element
+    /// (src/elements/beams.cpp: "node_xi[i] = 2. * nodes[...].s - 1.").
+    ///
+    /// USED ONLY in explicit-geometry mode (BeamInput::nodes): it must be non-decreasing across
+    /// that list (equal neighbours are accepted; the usual case is s = 0.5 * (xi + 1) for an
+    /// element's own nodes). It also feeds BodyData::node_xi, so BeamInterface::NodeAt and
+    /// SetLoad(s) agree with the geometry the caller supplied.
+    ///
+    /// IGNORED by InterfaceBuilder::AddNode: a standalone node belongs to no element, so it has no
+    /// parametric location and is stored with s = 0.
+    double s{0.};
 };
 
 /// Everything needed to build one beam body. The builder consumes this; the interface keeps a copy
@@ -171,36 +235,48 @@ struct BeamInput {
 
     /// Root boundary condition and initial motion.
     RootInput root{};
-};
 
-//------------------------------------------------------------------------------
-// Standalone nodes, point masses and springs (v1.1)
-//------------------------------------------------------------------------------
+    //---- explicit geometry (v1.3) ---------------------------------------------------------------
+    //
+    // THE SECOND ENTRY POINT. By default a beam is described by SPARSE reference-axis keypoints
+    // and sections, and the BUILDER discretises it: it fits the line onto the GLL basis, derives
+    // q0 from the fitted tangent, refines the sections and generates the quadrature. That is the
+    // right contract for a caller who thinks in "a beam from here to there".
+    //
+    // An upper layer (Python/Julia) that has ALREADY discretised the beam -- typically because it
+    // read a YAML deck or an external tool's output and computed the final nodes, sections and
+    // quadrature itself -- must be able to hand that discretisation over without the library
+    // re-deriving (and thereby changing) it. Setting `nodes` non-empty switches the beam to
+    // EXPLICIT GEOMETRY MODE:
+    //
+    //   * the nodes are used exactly as given (x0/u0/v0/vd0/s); no reference-line fit, no tangent,
+    //     no placement in space, and therefore no rigid-body velocity/acceleration field either;
+    //   * `quadrature` is used exactly as given; no GL/GLL generator runs;
+    //   * `sections` are used as given, with NO refinement and NO interpolation onto a denser
+    //     section grid: only the reference twist (if any) still rotates each supplied matrix at
+    //     its own s, because that rotation is a property of the section frame, not of the
+    //     discretisation;
+    //   * `element_order`, `ref_axis`, `quadrature_rule`, `quadrature_style` and
+    //     `section_refinement` are IGNORED (they describe the fitted path);
+    //   * RootInput::prescribe still applies to the FIRST explicit node (a PrescribedBC with
+    //     RootInput::prescribed_displacement), exactly as in fitted mode. RootInput::position,
+    //     RootInput::velocity and RootInput::acceleration are IGNORED, because the nodes already
+    //     carry global coordinates and their own initial motion.
+    //
+    // The facade does not parse YAML and has no notion of what a YAML deck is; this is the seam
+    // where that translation happens, on the caller's side of the boundary.
+    //
+    // Validation (std::invalid_argument at Build()): at least two nodes, non-empty quadrature with
+    // every xi in [-1, 1], at least one section, node s non-decreasing, and no NaN/Inf anywhere in
+    // a node.
 
-/// One STANDALONE node: a node that belongs to no beam element. It is the node-side half of the
-/// mass/spring/rotation-control features, and it is also useful on its own for a hub node, a
-/// support point, or an extra node a constraint is attached to.
-///
-/// NUMBERING: standalone nodes are numbered FIRST, in the order InterfaceBuilder::AddNode was
-/// called, i.e. 0 .. NodeCount()-1; the beam nodes follow in body order. InterfaceBuilder::AddNode
-/// returns that final id at call time, so an id can be stored and used before Build() runs.
-/// Each standalone node costs a full 6 dofs (all components active), like a beam node.
-///
-/// The initial motion is given PER NODE, not as a rigid-body field: unlike a beam root there is no
-/// implied rotation about a common point, so v0/vd0 are stored verbatim.
-struct NodeInput {
-    /// Reference pose [x, y, z, qw, qx, qy, qz]. Default-constructed is all-zero, which the
-    /// conversion treats as the identity quaternion (types.hpp: [w, x, y, z], scalar first).
-    Pose x0{};
+    /// Explicit node list. NON-EMPTY => explicit geometry mode (see the block comment above).
+    /// Empty (the default) => the fitted path, using `ref_axis`.
+    std::vector<NodeInput> nodes{};
 
-    /// Initial displacement/rotation relative to x0: [ux, uy, uz, qw, qx, qy, qz].
-    Pose u0{};
-
-    /// Initial velocity [vx, vy, vz, wx, wy, wz], global frame.
-    Vector6 v0{};
-
-    /// Initial acceleration [ax, ay, az, alpha_x, alpha_y, alpha_z], global frame.
-    Vector6 vd0{};
+    /// Explicit quadrature points {xi in [-1, 1], weight}. Required in explicit geometry mode;
+    /// ignored in the default (fitted) mode. The order of the points is preserved verbatim.
+    std::vector<std::array<double, 2>> quadrature{};
 };
 
 //------------------------------------------------------------------------------

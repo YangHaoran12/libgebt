@@ -1,7 +1,7 @@
 # gebt — Python API for libgebt
 
 ctypes binding over the C ABI in [`include/gebt/gebt_c.h`](../../include/gebt/gebt_c.h)
-(currently **C ABI v1.2**, `GEBT_ABI_VERSION == 0x00010002`).
+(currently **C ABI v1.3**, `GEBT_ABI_VERSION == 0x00010003`).
 Pure Python; the only runtime dependency is **numpy** (data exchange: structured node arrays and
 zero-copy load buffers). There is no build step and no pybind11/cffi.
 
@@ -18,7 +18,7 @@ cmake --build build -j
 # 2) point the loader at it (all three settings are optional)
 export GEBT_LIB=$PWD/build/libgebt.so
 export PYTHONPATH=$PWD/bindings/python
-python3 -c "import gebt; print(hex(gebt.abi_version()))"   # -> 0x10002
+python3 -c "import gebt; print(hex(gebt.abi_version()))"   # -> 0x10003
 ```
 
 `import gebt` does **not** load the library; it is loaded on the first `gebt.abi_version()`
@@ -73,6 +73,7 @@ with gebt.Simulation(model) as sim:          # or: sim = model.system()
 | `gebt.StepResult` | `converged`, `iterations`, `solve_attempts`, `load_factor`, `linear_solve_failed`, `errors` (with `step(capture_errors=True)`). |
 | constraints | `gebt.Fixed(node)`, `gebt.Prescribed(node, u=(3,), q=(4,) wxyz)`, `gebt.RigidJoint(node_a, node_b)`, `gebt.RevoluteJoint(node_a, node_b, axis=(0, 0, 1))`, `gebt.RotationControl(node_a, node_b, axis=(0, 0, 1), control=0.0)`, `gebt.SphericalJoint(node_a, node_b)` (v1.2, 3 rows), `gebt.RevoluteJointTorque(node_a, node_b, axis=(0, 0, 1), torque=0.0)` (v1.2, 5 rows + torque). |
 | `gebt.NODE_DTYPE` | numpy structured dtype of one node record (`id`, `position[7]`, `displacement[7]`, `velocity[6]`, `acceleration[6]`, `loads[6]`; 264 B, `align=True`). `gebt.NODE_COLUMNS == 32`. |
+| `gebt.read_iea15mw_beam_tsv` | reader for `xval/data/iea15mw_beam.tsv` (also `gebt.io.read_iea15mw_beam_tsv`): returns `nodes`/`sections`/`quadrature`/`mu` in exactly the shape `add_beam` takes. A YAML/TSV-deck translator lives *here*, in Python; the library never parses a deck (see "Explicit geometry (YAML in Python)"). |
 | `gebt.CONSTRAINT_KINDS` | `gebt_constraint.kind` by name: `fixed=0`, `prescribed=1`, `rigid_joint=2`, `revolute_joint=3`, `rotation_control=4`, `spherical_joint=5`, `revolute_joint_torque=6` (`CONSTRAINT_KIND_NAMES` is the inverse). |
 
 `System` methods: `step(strict=False, capture_errors=False)`, `set_node_load(node, loads6)`,
@@ -83,7 +84,7 @@ with gebt.Simulation(model) as sim:          # or: sim = model.system()
 `constraint_loads()`, `structural_matrices()` (v1.2), `save()`, `restore()`, plus `num_nodes`,
 `num_constraint_rows`, `num_system_dofs` (v1.2), `time`, `time_step_index`, `close()` and `with`.
 
-`Model` methods: `add_beam(**kw)`, `add_node(**kw)`, `add_mass_element(node, mass)`,
+`Model` methods: `add_beam(**kw)` (v1.3 also `nodes=...`/`quadrature=[(xi, w), ...]` for explicit geometry), `add_node(**kw)`, `add_mass_element(node, mass)`,
 `add_spring_element(node0, node1, stiffness, undeformed_length)`, `add_constraint(descriptor)`,
 `finalize()`, `system()`, `clone()`, `close()`, plus `num_nodes`, `num_bodies`,
 `num_standalone_nodes`, `standalone_nodes`, `body_node_range(body)`, `body_nodes(body)`,
@@ -279,11 +280,95 @@ These four capabilities are exactly the building blocks behind the four C++ case
 `mirror_dynamic.SKIPPED` entries, and they are now wired into the mirrors:
 `xval_generator_torque` (kind 6), `xval_heavy_top` / `xval_heavy_top_regression`
 (`SphericalJoint` + `add_mass_element`), and `xval_beam_damping` (`structural_matrices()` +
-`set_node_velocity`).  The fifth entry, `xval_iea15mw`, is still skipped, but for a *discretisation*
-reason: its golden stores the 50 refined (already twist-rotated) sections of a 26-user-section
-2-point rule, not the user sections + twist distribution `add_beam(twist=...)` takes, so the exact
-discrete model cannot be rebuilt through the public API (the recorded reason includes the measured
-2.2e-1 mismatch).
+`set_node_velocity`).
+
+### Explicit geometry (YAML in Python) -- ABI v1.3 additions
+
+v1.3 appends four fields to `gebt_beam_input` (384 -> **416 B**): `nodes` (@384), `n_nodes` (@392),
+`quadrature` (@400), `n_quadrature` (@408), plus the 16 B value type
+`gebt_quadrature_point {xi, weight}`. `n_nodes >= 2` switches that beam body to **explicit
+geometry**: the caller hands over the FINAL discretisation and the library uses it verbatim -- no
+reference-axis fit, no root placement, no section refinement, no GL/GLL generator.
+`n_nodes == 0` keeps the fitted path exactly as before, so every existing call is unchanged.
+
+**Who translates a YAML deck?** Not the library -- it deliberately has no parser for windIO,
+OpenFAST or any other input format. The translation from a deck to the flat arrays (nodes, 6x6
+sections, `(xi, weight)` points, `mu`) belongs to the caller: a Python script, a preprocessor, or
+the package's own `gebt.io` reader for structured dumps. That keeps "input-format adaptation"
+and "interface numerics" separate: the interface takes 36-value matrices and explicit quadrature,
+the adapter knows the YAML key layout. `read_iea15mw_beam_tsv` below is the worked example: the
+data is the geometry kynema-fmb's `BeamBuilder` produced from the IEA-15MW windIO deck, dumped
+once by `xval/kynema/gen_iea15mw.cpp` and read by both the C++ cross-validation test and its
+Python mirror.
+
+**`Model.add_beam(nodes=..., quadrature=...)`.** The explicit path takes:
+
+```python
+model.add_beam(
+    nodes=[
+        # (s, x0_7) or (s, x0_7, u0_7), (s, x0_7, u0_7, v0_6), (s, x0_7, u0_7, v0_6, vd0_6)
+        (0.0, (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)),
+        (0.5, (5.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)),
+        (1.0, (10.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)),
+    ],
+    quadrature=[(-0.5773502691896257, 1.0), (0.5773502691896257, 1.0)],  # (xi, weight), xi in [-1,1]
+    sections=[(0.0, mass, stiffness), (1.0, mass, stiffness)],           # used AS GIVEN
+    damping=np.zeros(6),
+    root="fixed",                          # still applies: PrescribedBC at the FIRST node
+)
+```
+
+* `nodes` -- one item per node. `s` is the node's element parameter coordinate in `[0, 1]`
+  (`xi = 2 s - 1`) and must be non-decreasing; `x0_7 = [x, y, z, qw, qx, qy, qz]` is the GLOBAL
+  reference pose; `u0_7` (default identity), `v0_6`/`vd0_6` (default zero) are the node's own
+  initial motion. Because the nodes already sit in global coordinates, `root_position`,
+  `root_velocity` and `root_acceleration` are ignored on this path.
+* `quadrature` -- the `(xi, weight)` points, used verbatim in the given order (no generator, no
+  reordering). At least one point; every `xi` in `[-1, 1]`. (The same keyword keeps its old
+  meaning on the fitted path: the rule name/code.)
+* `sections` -- required, and used with **no refinement and no interpolation**: they are already
+  the final material-frame matrices. A reference twist (`twist=`) still rotates each supplied
+  matrix at its own `s`, because the twist belongs to the section frame.
+* `element_order`, `ref_axis`, `style`, `section_refinement` are ignored on this path -- pass
+  nothing (the wrapper leaves them zero/NULL).
+* Python-side checks are deliberately limited to cheap shape/domain checks with clear messages
+  (item length, 7/6-component vectors, `s` non-decreasing, at least two nodes, `xi in [-1, 1]`);
+  the value validation the facade owns (NaN/Inf, section/twist station ranges) still surfaces from
+  `finalize()` as `GebtInvalidArgumentError` (a `ValueError`). Passing `quadrature=` points with
+  `nodes=None` is a self-inconsistent descriptor: the wrapper forwards it and the library's
+  `-1` surfaces as `GebtInvalidArgumentError` (a `ValueError`).
+
+`Model.body_node_range` bookkeeping follows the explicit node count, so constraints/loads on body
+`b` still work: body `b` owns exactly the nodes you passed, in the order you passed them.
+
+#### Example: IEA-15MW blade from a structured dump
+
+```python
+import numpy as np
+import gebt
+
+beam = gebt.read_iea15mw_beam_tsv("xval/data/iea15mw_beam.tsv")   # or gebt.io.read_iea15mw_beam_tsv
+model = gebt.Model(dynamic=True, dt=1e-3, rho_inf=0.4, atol=1e-10, rtol=1e-8, max_iter=20)
+body = model.add_beam(
+    nodes=beam["nodes"],              # 11 nodes with their element coordinate s
+    sections=beam["sections"],        # 50 refined, already twist-rotated 6x6 sections
+    quadrature=beam["quadrature"],    # 50 (xi, weight) points
+    damping=beam["mu"],               # mu = 0 here
+    root="prescribed",                # identity enforced root displacement == clamped
+)
+model.finalize()
+sim = model.system()
+sim.set_node_load(model.tip_node(body), [0.0, 0.0, -200.0e3, 0.0, 0.0, 0.0])
+for _ in range(1000):
+    assert sim.step().converged
+```
+
+`read_iea15mw_beam_tsv` returns `{"nodes": [(s, x0)], "sections": [(s, M, C)], "quadrature":
+[(xi, w)], "mu": np.ndarray(6), "n_nodes", "n_sections", "n_quad"}`; `M`/`C` are `(6, 6)` float64
+and `x0` a 7-float array. It validates the file's `# n_nodes` / `# n_sections` / `# n_quad`
+declarations against the rows and raises `FileNotFoundError` for a missing file. This is the same
+file `tests/xval_iea15mw.cpp` reads, so the C++ test and the Python mirror (and the parity dump)
+run the identical discrete model.
 
 ### Body / node numbering (`Model`)
 
@@ -309,7 +394,7 @@ numbered first regardless of add order, so `body_node_range` accounts for every 
 added **so far**: the beam node ids are final once no more `add_node` calls follow, i.e. at
 `finalize()`. The ids are the ones the finalized model and every `System` use.
 
-## Notes and limitations (ABI v1.2)
+## Notes and limitations (ABI v1.3)
 
 - **Handles are not thread safe** (each owns a mutable `last_error` slot and the solver state is
   unsynchronised): use one handle per thread. Distinct systems created from one model are
@@ -340,9 +425,12 @@ GEBT_LIB=$PWD/build/libgebt.so PYTHONPATH=$PWD/bindings/python \
 The suite covers the C ABI contract (`test_contract.py`: ABI version and layout, error mapping,
 model freeze, buffer/index rules, non-convergence, independent systems, save/restore, lifetime,
 the constraint kinds, standalone nodes, mass/spring elements, `RotationControl` plus its run-time
-setter, the v1.1 initial-condition flag, and the v1.2 additions -- reference twist, `SphericalJoint`,
+setter, the v1.1 initial-condition flag, the v1.2 additions -- reference twist, `SphericalJoint`,
 `RevoluteJointTorque` with its run-time torque setter, the structural matrix export and the per-node
-initial velocity/acceleration), the `dynamic_composite` cross-validation golden
+initial velocity/acceleration -- and the v1.3 additions: the 416 B `BeamInput` /
+`gebt_quadrature_point` layout, explicit geometry vs the fitted path on the same discretisation,
+the explicit node-record round trip and the Python-side / library-side error contract), the
+`dynamic_composite` cross-validation golden
 (`test_golden.py`: 200 steps, `|Δ| ≤ atol + rtol·|golden|`, measured worst ≈ 5.3e-10) and the
 README example (`test_readme_example.py`).
 
@@ -351,13 +439,12 @@ Python API: `mirror_static.py` / `mirror_dynamic.py` hold the case builders and 
 dict keyed by ctest name (the shared `mirror_common.CaseRun` contract), so a parity harness can
 pair them with the C++ side. `test_mirror_dynamic.py` additionally covers `System.set_prescribed`,
 `System.set_constraint_control`, `RotationControl`, the mass/spring/standalone-node cases, the
-v1.2 spherical joint / joint torque / structural-matrix eigenproblem and the `Model` body/node
-numbering, and records the one case still missing a Python mirror in `mirror_dynamic.SKIPPED`
-with the concrete reason (`xval_iea15mw`; see "ABI v1.2 additions" above).
+v1.2 spherical joint / joint torque / structural-matrix eigenproblem, the v1.3 explicit-geometry
+IEA-15MW blade, and the `Model` body/node numbering. `mirror_dynamic.SKIPPED` is empty: every
+ctest case with a Python counterpart is also a parity candidate.
 
-On this checkout the suite is **114 passed / 1 skipped** (the skip is the single
-`mirror_dynamic.SKIPPED` case, see above).  Thirteen `xval/*.tsv` golden trajectories are
-reproduced through this package with the golden's own criterion
+On this checkout the suite is **121 passed / 0 skipped**.  Fourteen `xval/*.tsv` golden
+trajectories are reproduced through this package with the golden's own criterion
 (`|Δ| ≤ atol + rtol·|golden|`), and every run reports the measured worst:
 
 | golden (ctest) | steps × columns | measured max&#124;Δ&#124; | criterion (atol, rtol) |
@@ -375,13 +462,16 @@ reproduced through this package with the golden's own criterion
 | `heavy_top_regression` (`xval_heavy_top_regression`) | 40 samples × 7 | 1.6e-14 | 1e-10, 1e-6 |
 | `rotating_beam_generator_torque` (`xval_generator_torque`) | 10 × 72 | 5.5e-14 | 1e-10, 1e-8 |
 | `beam_damping` (`xval_beam_damping`) | 384 × 1 | 1.4e-15 | 1e-10, 1e-6 |
+| `iea15mw` (`xval_iea15mw`, explicit geometry) | 100 samples × 77 | 1.3e-9 | 1e-9, 1e-6 |
 
 The two cases that used to be documented skips (`xval_rotating_beam`, `xval_massless`) now pass
 strictly because v1.1 can express their initial state exactly
 (`add_beam(root_velocity_sets_acceleration=False)` sets the nodal velocities without the
 centripetal initial acceleration the C++ fixtures leave at zero), and the four v1.2 cases above
 pass because v1.2 added the constraint kinds, the structural matrix export and the per-node
-initial velocity setter.  `xval_beam_damping` additionally checks the golden's eigensolution
+initial velocity setter; `xval_iea15mw` passes because v1.3's explicit-geometry entry point takes
+the dumped final discretisation verbatim (worst |Δ| = 1.3e-9 against the golden's 1e-9/1e-6
+criterion, the same number the C++ `xval_iea15mw` test reports).  `xval_beam_damping` additionally checks the golden's eigensolution
 metadata: the computed first mode matches the golden's `# vector initial_velocity` to 1.4e-14
 (the C++ test's own bound is 1e-8), omega to 1.5e-13 relative, and the log-decrement/frequency
 assertions (4e-4 / 1e-6) hold on the trajectory.
@@ -416,13 +506,16 @@ The executable is taken from `$GEBT_STATE_DUMP` when set, otherwise from
 `mirror_dynamic.CASES` (minus `mirror_dynamic.SKIPPED`, which has no Python mirror construction at
 all) is compared: `steps`, `dt` and the node count must match, and every component of the
 `[ux, uy, uz, qw, qx, qy, qz]` state must satisfy `|python - cpp| <= 1e-11 + 1e-9*|cpp|`. On this
-checkout all **22** cases agree to exactly `0.0` except `xval_beam_damping` (1.6e-15), whose
+checkout all **23** cases agree to exactly `0.0` except `xval_beam_damping` (1.6e-15), whose
 initial velocity is an eigenvector from two different eigensolvers (numpy's Cholesky-reduced
 `eigh` vs the C++ `GeneralizedEigenSolver`); the tolerance is the harness contract for a Python
 side built differently, e.g. from another commit.
 
 Each run rewrites [`tests/PARITY.md`](tests/PARITY.md) with the per-case table (nodes, steps, worst
-absolute/relative difference, tolerance, status), the skip list and the construction notes. The
+absolute/relative difference, tolerance, status) and the construction notes; with
+`mirror_dynamic.SKIPPED` empty there is no skip list left.  `xval_iea15mw` is included since ABI
+v1.3: both ends read `xval/data/iea15mw_beam.tsv` and build the explicit model with the same
+clamped root and tip load. The
 mass/spring/rotation-control cases (`xval_mass_force`, `xval_precession`, `xval_spring_mass`,
 `xval_rotation_control`, `xval_compound_rotation`, `xval_revolute_joint`) and `xval_massless`
 create their hub/mass/ground nodes with `Model.add_node` (v1.1 standalone nodes), matching
