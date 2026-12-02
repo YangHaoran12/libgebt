@@ -1,0 +1,762 @@
+// Cross-language parity dump: run one case through the C++ public API (gebt::api) and print the
+// final accepted node states in exactly the format the Python mirrors produce
+// (bindings/python/tests/mirror_common.CaseRun.to_text()).
+//
+// WHY THIS EXISTS
+// ---------------
+// tests/*.cpp exercise the library through the low-level Model/State APIs, while the Python package
+// drives it through the C ABI, which is a thin wrapper over this same facade
+// (src/api/c_api.cpp `gebt_model_add_beam` -> InterfaceBuilder::Beam).  A dump built with the
+// facade therefore proves the *public* entry points agree: same case, same construction, same
+// numbers, no case-specific glue on either side.
+//
+// CONSTRUCTION RULE
+// -----------------
+// Every case below rebuilds the construction of its Python mirror in
+// bindings/python/tests/mirror_static.py / mirror_dynamic.py, using the same
+// element_order / section_refinement / sections / damping / root / loads / parameters, and the same
+// ghost-beam device for the joint cases (ABI v1 has no node-only body; the mirrors materialise
+// massless nodes as a zero-mass, zero-stiffness beam, and so does this file).  Only the final
+// displacement rows are printed, in the node order the mirror reports.
+//
+// STATE CONVENTION
+// ----------------
+// Final accepted state per node: [ux, uy, uz, qw, qx, qy, qz] = gebt_node_data.displacement.
+//   * steps is the number of solve calls the mirror makes;
+//   * dt is the value the mirror puts in its CaseRun (0.0 for the static cases).
+// For static_load_bisection the printed state is part 1 (the full-load rollup), matching the
+// mirror's documented CaseRun semantics.
+//
+// USAGE
+//   ./gebt_state_dump <case>     # one case, CaseRun.to_text() format on stdout
+//   ./gebt_state_dump --list     # supported case names, one per line
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "gebt/api/gebt.hpp"
+
+namespace {
+
+using gebt::api::BeamBuilder;
+using gebt::api::BeamInterface;
+using gebt::api::ConstraintInput;
+using gebt::api::InterfaceBuilder;
+using gebt::api::Matrix6;
+using gebt::api::Pose;
+using gebt::api::QuadratureRule;
+using gebt::api::QuadratureStyle;
+using gebt::api::RefAxisPointInput;
+using gebt::api::Vector3;
+using gebt::api::Vector6;
+
+constexpr double kPi = 3.14159265358979323846;  // same double as math.pi / np.pi
+
+// ---------------------------------------------------------------------------------------------
+// Section matrices, copied verbatim from the Python mirrors (which copied them from tests/*.cpp).
+// Material frame, section order [axial, shear1, shear2, bend1, bend2, torsion].
+// ---------------------------------------------------------------------------------------------
+const Matrix6 kZero6{};
+const Matrix6 kIdentity6{{
+    {1., 0., 0., 0., 0., 0.},
+    {0., 1., 0., 0., 0., 0.},
+    {0., 0., 1., 0., 0., 0.},
+    {0., 0., 0., 1., 0., 0.},
+    {0., 0., 0., 0., 1., 0.},
+    {0., 0., 0., 0., 0., 1.},
+}};
+
+// mirror_static.KYNEMA_MASS / KYNEMA_STIFFNESS (tests/cantilever.cpp:19-29).
+const Matrix6 kKynemaMass{{
+    {8.538e-2, 0., 0., 0., 0., 0.},
+    {0., 8.538e-2, 0., 0., 0., 0.},
+    {0., 0., 8.538e-2, 0., 0., 0.},
+    {0., 0., 0., 1.4433e-2, 0., 0.},
+    {0., 0., 0., 0., 0.40972e-2, 0.},
+    {0., 0., 0., 0., 0., 1.0336e-2},
+}};
+const Matrix6 kKynemaStiffness{{
+    {1368.17e3, 0., 0., 0., 0., 0.},
+    {0., 88.56e3, 0., 0., 0., 0.},
+    {0., 0., 38.78e3, 0., 0., 0.},
+    {0., 0., 0., 16.9600e3, 17.6100e3, -0.3510e3},
+    {0., 0., 0., 17.6100e3, 59.1200e3, -0.3700e3},
+    {0., 0., 0., -0.3510e3, -0.3700e3, 141.470e3},
+}};
+
+// mirror_static.COMPOSITE_STIFFNESS (tests/composite_bending.cpp:23-29).
+const Matrix6 kCompositeStiffness = kKynemaStiffness;
+
+// mirror_static.ROLLUP_STIFFNESS (tests/rollup.cpp:28-31).
+const Matrix6 kRollupStiffness{{
+    {1770e3, 0., 0., 0., 0., 0.},
+    {0., 1770e3, 0., 0., 0., 0.},
+    {0., 0., 1770e3, 0., 0., 0.},
+    {0., 0., 0., 8.16e3, 0., 0.},
+    {0., 0., 0., 0., 86.9e3, 0.},
+    {0., 0., 0., 0., 0., 215.0e3},
+}};
+
+// mirror_static.CURVED_STIFFNESS (tests/curved_bending.cpp:204).
+const Matrix6 kCurvedStiffness{{
+    {100.0e5, 0., 0., 0., 0., 0.},
+    {0., 41.6667e5, 0., 0., 0., 0.},
+    {0., 0., 41.6667e5, 0., 0., 0.},
+    {0., 0., 0., 8.333e5, 0., 0.},
+    {0., 0., 0., 0., 8.333e5, 0.},
+    {0., 0., 0., 0., 0., 8.333e5},
+}};
+
+// mirror_dynamic.COMPOSITE_MASS (tests/dynamic_composite_case.hpp:37-52 and the joint tests).
+const Matrix6 kCompositeMass{{
+    {8.538e-2, 0., 0., 0., 0., 0.},
+    {0., 8.538e-2, 0., 0., 0., 0.},
+    {0., 0., 8.538e-2, 0., 0., 0.},
+    {0., 0., 0., 1.4433e-2, 0., 0.},
+    {0., 0., 0., 0., 0.4097e-2, 0.},
+    {0., 0., 0., 0., 0., 1.0336e-2},
+}};
+
+// mirror_dynamic.ROTATING_MASS (tests/rotating_beam_fixture.hpp:30-46): M(4,4) has six
+// significant digits, unlike the dynamic_composite section.
+const Matrix6 kRotatingMass{{
+    {8.538e-2, 0., 0., 0., 0., 0.},
+    {0., 8.538e-2, 0., 0., 0., 0.},
+    {0., 0., 8.538e-2, 0., 0., 0.},
+    {0., 0., 0., 1.4433e-2, 0., 0.},
+    {0., 0., 0., 0., 0.40972e-2, 0.},
+    {0., 0., 0., 0., 0., 1.0336e-2},
+}};
+
+// mirror_static.BISECTION_CANTILEVER_MASS (tests/static_load_bisection.cpp:25-32).
+const Matrix6 kBisectionCantileverMass{{
+    {8.538e-2, 0., 0., 0., 0., 0.},
+    {0., 8.538e-2, 0., 0., 0., 0.},
+    {0., 0., 8.538e-2, 0., 0., 0.},
+    {0., 0., 0., 1.4433e-2, 0., 0.},
+    {0., 0., 0., 0., 0.4097e-2, 0.},
+    {0., 0., 0., 0., 0., 1.0336e-2},
+}};
+
+// mirror_dynamic.REVOLUTE_MASS / REVOLUTE_STIFFNESS (tests/revolute_joint.cpp:15-16).
+const Matrix6 kRevoluteMass{{
+    {1.0, 0., 0., 0., 0., 0.},
+    {0., 1.0, 0., 0., 0., 0.},
+    {0., 0., 1.0, 0., 0., 0.},
+    {0., 0., 0., 0.1, 0., 0.},
+    {0., 0., 0., 0., 0.05, 0.},
+    {0., 0., 0., 0., 0., 0.05},
+}};
+const Matrix6 kRevoluteStiffness{{
+    {1e4, 0., 0., 0., 0., 0.},
+    {0., 1e4, 0., 0., 0., 0.},
+    {0., 0., 1e4, 0., 0., 0.},
+    {0., 0., 0., 1e3, 0., 0.},
+    {0., 0., 0., 0., 1e3, 0.},
+    {0., 0., 0., 0., 0., 1e3},
+}};
+
+// mirror_static.ROLLUP_TIP_MOMENT: My = -2*pi*E*I/L rolls the beam into a full circle.
+const double kRollupTipMoment = -2.0 * kPi * 86.9e3 / 10.0;
+
+// mirror_dynamic fixture constants (tests/rotating_beam_fixture.hpp:24-26).
+constexpr double kHubSize = 2.0;
+constexpr double kTimeStep = 0.01;
+constexpr double kOmega = 0.1;
+
+// ---------------------------------------------------------------------------------------------
+// Solver parameters: the Python Model equivalent of StepParameters::FromRhoInf(...).
+// ---------------------------------------------------------------------------------------------
+struct SolveConfig {
+    bool dynamic{false};
+    double dt{1.0};
+    double rho_inf{1.0};
+    double atol{1e-11};
+    double rtol{1e-9};
+    std::size_t max_iter{15};
+    std::size_t static_load_retries{20};
+    Vector3 gravity{0., 0., 0.};
+};
+
+// mirror_static._STATIC_PARAMS (and the joint cases): FromRhoInf(false, 15, 1.0, 1.0, 1e-11,
+// 1e-9), 20 static retries, zero gravity.
+SolveConfig StaticSolve(std::size_t max_iter = 15) {
+    SolveConfig config;
+    config.dynamic = false;
+    config.dt = 1.0;
+    config.rho_inf = 1.0;
+    config.atol = 1e-11;
+    config.rtol = 1e-9;
+    config.max_iter = max_iter;
+    config.static_load_retries = 20;
+    return config;
+}
+
+// mirror_static._CANTILEVER_PARAMS / mirror_dynamic's Model(dynamic=True, ...) calls.
+SolveConfig DynamicSolve(double dt, double rho_inf, double atol, double rtol,
+                         std::size_t max_iter) {
+    SolveConfig config;
+    config.dynamic = true;
+    config.dt = dt;
+    config.rho_inf = rho_inf;
+    config.atol = atol;
+    config.rtol = rtol;
+    config.max_iter = max_iter;
+    config.static_load_retries = 20;
+    return config;
+}
+
+void Configure(gebt::api::SolutionBuilder& solution, const SolveConfig& config) {
+    if (config.dynamic) {
+        solution.EnableDynamicSolve();
+    } else {
+        solution.EnableStaticSolve();
+    }
+    solution.SetTimeStep(config.dt);
+    solution.SetDampingFactor(config.rho_inf);
+    solution.SetTolerances(config.atol, config.rtol);
+    solution.SetMaximumNonlinearIterations(config.max_iter);
+    solution.SetStaticLoadRetries(config.static_load_retries);
+    solution.SetGravity(config.gravity);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Beam construction helpers
+// ---------------------------------------------------------------------------------------------
+std::vector<RefAxisPointInput> StraightAxis(const Vector3& start, const Vector3& direction,
+                                            double length) {
+    const Vector3 tip{start[0] + length * direction[0], start[1] + length * direction[1],
+                      start[2] + length * direction[2]};
+    return {{0., start}, {1., tip}};
+}
+
+std::vector<RefAxisPointInput> StraightAxisX(double length, double offset = 0.0) {
+    return StraightAxis({offset, 0., 0.}, {1., 0., 0.}, length);
+}
+
+// tests/curved_bending.cpp:206-212, keypoints exactly as mirror_static._curved_axis() divides them
+// by the last grid location (the builder normalises the keypoint grid onto [-1, 1] itself).
+std::vector<RefAxisPointInput> CurvedAxis() {
+    constexpr double kGrid0 = 0.0;
+    constexpr double kGrid1 = 3.82683e+01;
+    constexpr double kGrid2 = 7.07107e+01;
+    return {
+        {kGrid0 / kGrid2, {0.0, 0.0, 0.0}},
+        {kGrid1 / kGrid2, {3.82683e+01, -7.61205e+00, 0.0}},
+        {1.0, {7.07107e+01, -2.92893e+01, 0.0}},
+    };
+}
+
+struct BeamOptions {
+    std::size_t element_order{1};
+    std::size_t section_refinement{0};  // quadrature points - 1 (whole-beam GL)
+    Matrix6 mass{};
+    Matrix6 stiffness{};
+    std::vector<RefAxisPointInput> ref_axis{};
+    bool fixed_root{false};
+    bool has_root_velocity{false};
+    Vector6 root_velocity{0., 0., 0., 0., 0., 0.};
+};
+
+std::size_t AddBeamBody(InterfaceBuilder& builder, const BeamOptions& options) {
+    BeamBuilder& beam = builder.Beam(builder.BeamCount());
+    beam.SetElementOrder(options.element_order)
+        .SetQuadratureRule(QuadratureRule::GaussLegendre)
+        .SetQuadratureStyle(QuadratureStyle::WholeBeam)
+        .SetSectionRefinement(options.section_refinement)
+        .SetDampingProperties(Vector6{0., 0., 0., 0., 0., 0.});
+    if (options.fixed_root) {
+        beam.FixRoot();
+    } else {
+        beam.FreeRoot();
+    }
+    if (options.has_root_velocity) {
+        beam.SetRootVelocity(options.root_velocity);
+    }
+    for (const RefAxisPointInput& point : options.ref_axis) {
+        beam.AddRefAxisPoint(point.s, point.position);
+    }
+    beam.AddSection(0., options.mass, options.stiffness);
+    beam.AddSection(1., options.mass, options.stiffness);
+    return builder.BeamCount() - 1;
+}
+
+// mirror_dynamic._add_ghost_nodes: ABI v1 has no node-only body, so a standalone node is a beam
+// whose mass AND stiffness are zero.  It contributes no force, energy or inertia; only its two node
+// ids matter.
+std::size_t AddGhostBody(InterfaceBuilder& builder) {
+    BeamOptions ghost;
+    ghost.element_order = 1;
+    ghost.section_refinement = 0;  // one Gauss-Legendre point, quadrature_points = 1
+    ghost.mass = kZero6;
+    ghost.stiffness = kZero6;
+    ghost.ref_axis = StraightAxisX(1.0);
+    return AddBeamBody(builder, ghost);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output collection
+// ---------------------------------------------------------------------------------------------
+struct Dump {
+    std::string name;
+    int steps{0};
+    double dt{0.0};
+    std::vector<Pose> rows;
+};
+
+void RequireStep(BeamInterface& beam, const char* case_name) {
+    if (!beam.Step()) {
+        const auto& diagnostics = beam.LastStep();
+        std::fprintf(stderr,
+                     "gebt_state_dump: %s: step did not reach full load "
+                     "(load_factor=%g iterations=%zu)\n",
+                     case_name, diagnostics.load_factor, diagnostics.iterations);
+    }
+}
+
+std::vector<std::size_t> AllNodeIds(const BeamInterface& beam) {
+    std::vector<std::size_t> ids;
+    ids.reserve(beam.NumNodes());
+    for (std::size_t node = 0; node < beam.NumNodes(); ++node) ids.push_back(node);
+    return ids;
+}
+
+void AppendBodyNodes(const BeamInterface& beam, std::size_t body,
+                     std::vector<std::size_t>& ids) {
+    const std::vector<std::size_t>& body_nodes = beam.NodesOfBody(body);
+    ids.insert(ids.end(), body_nodes.begin(), body_nodes.end());
+}
+
+std::vector<Pose> ReadStates(const BeamInterface& beam, const std::vector<std::size_t>& ids) {
+    std::vector<Pose> rows;
+    rows.reserve(ids.size());
+    for (const std::size_t node : ids) rows.push_back(beam.GetNode(node).displacement);
+    return rows;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Static cases (mirror_static.CASES)
+// ---------------------------------------------------------------------------------------------
+Dump RunCantilever() {
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(0.005, 0.0, 1e-5, 1e-3, 5));
+
+    BeamOptions data;
+    data.element_order = 4;          // 5 GLL nodes
+    data.section_refinement = 6;     // 7-point Gauss-Legendre over the whole beam
+    data.mass = kKynemaMass;
+    data.stiffness = kKynemaStiffness;
+    data.ref_axis = StraightAxisX(10.0);
+    const std::size_t body = AddBeamBody(builder, data);
+
+    BeamInterface beam = builder.Build();
+    beam.AddConstraint(ConstraintInput::Fixed(beam.RootNode(body)));
+    const std::size_t tip = beam.TipNode(body);
+    for (int step = 0; step < 3; ++step) {
+        // kynema-fmb applies 100*sin(10*t) in z at the tip node.
+        const double force = 100.0 * std::sin(10.0 * 0.005 * (step + 1));
+        beam.SetNodeLoad(tip, Vector6{0., 0., force, 0., 0., 0.});
+        RequireStep(beam, "cantilever");
+    }
+    return {"cantilever", 3, 0.005, ReadStates(beam, AllNodeIds(beam))};
+}
+
+Dump RunCompositeBending() {
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), StaticSolve());
+
+    BeamOptions data;
+    data.element_order = 14;
+    data.section_refinement = 14;
+    data.mass = kIdentity6;
+    data.stiffness = kCompositeStiffness;
+    data.ref_axis = StraightAxisX(10.0);
+    const std::size_t body = AddBeamBody(builder, data);
+
+    BeamInterface beam = builder.Build();
+    beam.AddConstraint(ConstraintInput::Fixed(beam.RootNode(body)));
+    beam.SetNodeLoad(beam.TipNode(body), Vector6{0., 0., 150.0, 0., 0., 0.});
+    RequireStep(beam, "composite_bending");
+    return {"composite_bending", 1, 0.0, ReadStates(beam, AllNodeIds(beam))};
+}
+
+Dump RunRollup() {
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), StaticSolve());
+
+    BeamOptions data;
+    data.element_order = 14;
+    data.section_refinement = 14;
+    data.mass = kIdentity6;
+    data.stiffness = kRollupStiffness;
+    data.ref_axis = StraightAxisX(10.0);
+    const std::size_t body = AddBeamBody(builder, data);
+
+    BeamInterface beam = builder.Build();
+    beam.AddConstraint(ConstraintInput::Fixed(beam.RootNode(body)));
+    beam.SetNodeLoad(beam.TipNode(body), Vector6{0., 0., 0., 0., kRollupTipMoment, 0.});
+    RequireStep(beam, "rollup");
+    return {"rollup", 1, 0.0, ReadStates(beam, AllNodeIds(beam))};
+}
+
+Dump RunCurvedBending() {
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), StaticSolve());
+
+    BeamOptions data;
+    data.element_order = 14;
+    data.section_refinement = 14;
+    data.mass = kIdentity6;
+    data.stiffness = kCurvedStiffness;
+    data.ref_axis = CurvedAxis();
+    const std::size_t body = AddBeamBody(builder, data);
+
+    BeamInterface beam = builder.Build();
+    beam.AddConstraint(ConstraintInput::Fixed(beam.RootNode(body)));
+    beam.SetNodeLoad(beam.TipNode(body), Vector6{0., 0., 600.0, 0., 0., 0.});
+    RequireStep(beam, "curved_bending");
+    return {"curved_bending", 1, 0.0, ReadStates(beam, AllNodeIds(beam))};
+}
+
+Dump RunStaticLoadBisection() {
+    std::vector<Pose> rollup_states;
+
+    // Part 1: the rollup through step::Step, exactly as the mirror's first solve.
+    {
+        InterfaceBuilder builder;
+        Configure(builder.Solution(), StaticSolve(15));
+
+        BeamOptions data;
+        data.element_order = 14;
+        data.section_refinement = 14;
+        data.mass = kIdentity6;
+        data.stiffness = kRollupStiffness;
+        data.ref_axis = StraightAxisX(10.0);
+        const std::size_t body = AddBeamBody(builder, data);
+
+        BeamInterface beam = builder.Build();
+        beam.AddConstraint(ConstraintInput::Fixed(beam.RootNode(body)));
+        beam.SetNodeLoad(beam.TipNode(body), Vector6{0., 0., 0., 0., kRollupTipMoment, 0.});
+        RequireStep(beam, "static_load_bisection");
+        rollup_states = ReadStates(beam, AllNodeIds(beam));
+    }
+
+    // Part 2: the My = 1e4 cantilever that cannot reach full load (max_iter = 20).  Its state is
+    // the rolled-back partial configuration and is not part of the CaseRun, but the solve is part
+    // of the case, so it is run here too (the mirror's steps == 2 covers both solves).
+    {
+        InterfaceBuilder builder;
+        Configure(builder.Solution(), StaticSolve(20));
+
+        BeamOptions data;
+        data.element_order = 14;
+        data.section_refinement = 14;
+        data.mass = kBisectionCantileverMass;
+        data.stiffness = kKynemaStiffness;
+        data.ref_axis = StraightAxisX(10.0);
+        const std::size_t body = AddBeamBody(builder, data);
+
+        BeamInterface beam = builder.Build();
+        beam.AddConstraint(ConstraintInput::Fixed(beam.RootNode(body)));
+        beam.SetNodeLoad(beam.TipNode(body), Vector6{0., 0., 0., 0., 1.0e4, 0.});
+        // Non-convergence is the expected outcome of part 2; RequireStep only warns.
+        RequireStep(beam, "static_load_bisection (failing cantilever)");
+    }
+
+    return {"static_load_bisection", 2, 0.0, rollup_states};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dynamic / joint cases (mirror_dynamic.CASES)
+// ---------------------------------------------------------------------------------------------
+Dump RunDynamicComposite() {
+    constexpr int kSteps = 200;  // xval/golden/dynamic_composite.tsv
+    InterfaceBuilder builder;
+    // mirror_dynamic._DYNAMIC_COMPOSITE_PARAMS.
+    Configure(builder.Solution(), DynamicSolve(0.005, 0.0, 1e-7, 1e-5, 15));
+    builder.Solution().SetStaticLoadRetries(1);
+
+    BeamOptions data;
+    data.element_order = 4;
+    data.section_refinement = 4;  // quadrature_points = 5
+    data.mass = kCompositeMass;
+    data.stiffness = kCompositeStiffness;
+    data.ref_axis = StraightAxisX(10.0);
+    data.fixed_root = true;
+    const std::size_t body = AddBeamBody(builder, data);
+
+    BeamInterface beam = builder.Build();
+    beam.SetNodeLoad(beam.TipNode(body), Vector6{0., 0., 150.0, 0., 0., 0.});
+    for (int step = 0; step < kSteps; ++step) RequireStep(beam, "xval_dynamic_composite");
+    return {"xval_dynamic_composite", kSteps, 0.005, ReadStates(beam, AllNodeIds(beam))};
+}
+
+Dump RunRotatingBeam() {
+    constexpr int kSteps = 10;  // xval/golden/rotating_beam_step_convergence.tsv
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(kTimeStep, 0.9, 1e-5, 1e-3, 5));
+
+    BeamOptions data;
+    data.element_order = 5;
+    data.section_refinement = 6;  // quadrature_points = 7
+    data.mass = kRotatingMass;
+    data.stiffness = kCompositeStiffness;
+    data.ref_axis = StraightAxisX(10.0, kHubSize);
+    data.has_root_velocity = true;
+    data.root_velocity = Vector6{0., 0., 0., 0., 0., kOmega};  // v = omega x r about the origin
+    const std::size_t body = AddBeamBody(builder, data);
+
+    BeamInterface beam = builder.Build();
+    const std::size_t prescribed = beam.AddConstraint(ConstraintInput::Prescribed(
+        beam.RootNode(body), Pose{0., 0., 0., 1., 0., 0., 0.}));
+    for (int step_index = 1; step_index <= kSteps; ++step_index) {
+        const double angle = kOmega * kTimeStep * static_cast<double>(step_index);
+        const Pose command{kHubSize * std::cos(angle) - kHubSize, kHubSize * std::sin(angle), 0.0,
+                           std::cos(0.5 * angle), 0.0, 0.0, std::sin(0.5 * angle)};
+        beam.SetConstraintDisplacement(prescribed, command);
+        RequireStep(beam, "xval_rotating_beam");
+    }
+    return {"xval_rotating_beam", kSteps, kTimeStep, ReadStates(beam, AllNodeIds(beam))};
+}
+
+Dump RunMassless() {
+    constexpr int kSteps = 10;  // xval/golden/rotating_beam_massless.tsv
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(kTimeStep, 0.9, 1e-5, 1e-3, 5));
+
+    BeamOptions data;
+    data.element_order = 5;
+    data.section_refinement = 6;
+    data.mass = kRotatingMass;
+    data.stiffness = kCompositeStiffness;
+    data.ref_axis = StraightAxisX(10.0, kHubSize);
+    data.has_root_velocity = true;
+    data.root_velocity = Vector6{0., 0., 0., 0., 0., kOmega};
+    const std::size_t body = AddBeamBody(builder, data);
+    const std::size_t ghost = AddGhostBody(builder);
+
+    BeamInterface beam = builder.Build();
+    const std::size_t hub = beam.RootNode(ghost);
+    const std::size_t dummy = hub + 1;
+    beam.AddConstraint(ConstraintInput::RigidJoint(hub, beam.RootNode(body)));
+    const std::size_t prescribed = beam.AddConstraint(ConstraintInput::Prescribed(
+        hub, Pose{0., 0., 0., 1., 0., 0., 0.}));
+    beam.AddConstraint(ConstraintInput::Fixed(dummy));
+
+    std::vector<std::size_t> node_order;
+    AppendBodyNodes(beam, body, node_order);
+    node_order.push_back(hub);  // the mirror reports the six beam nodes, then the massless hub
+
+    for (int step_index = 1; step_index <= kSteps; ++step_index) {
+        const double angle = kOmega * kTimeStep * static_cast<double>(step_index);
+        const Pose command{0.0, 0.0, 0.0, std::cos(0.5 * angle), 0.0, 0.0,
+                           std::sin(0.5 * angle)};
+        beam.SetConstraintDisplacement(prescribed, command);
+        RequireStep(beam, "xval_massless");
+    }
+    return {"xval_massless", kSteps, kTimeStep, ReadStates(beam, node_order)};
+}
+
+Dump RunTwoBeamJoint() {
+    InterfaceBuilder builder;
+    // mirror_dynamic._TWO_BEAM_PARAMS: static, dt = 1, rho_inf = 1, 1e-11 / 1e-9, 20 iterations.
+    SolveConfig config = StaticSolve(20);
+    Configure(builder.Solution(), config);
+
+    BeamOptions first_beam;
+    first_beam.element_order = 6;
+    first_beam.section_refinement = 6;  // quadrature_points = 7
+    first_beam.mass = kCompositeMass;
+    first_beam.stiffness = kCompositeStiffness;
+    first_beam.ref_axis = StraightAxisX(10.0);
+    const std::size_t first = AddBeamBody(builder, first_beam);
+
+    BeamOptions second_beam = first_beam;
+    second_beam.ref_axis = StraightAxisX(10.0, 10.0);
+    const std::size_t second = AddBeamBody(builder, second_beam);
+
+    BeamInterface beam = builder.Build();
+    beam.AddConstraint(ConstraintInput::Fixed(beam.RootNode(first)));
+    beam.AddConstraint(ConstraintInput::RigidJoint(beam.TipNode(first), beam.RootNode(second)));
+    beam.SetNodeLoad(beam.TipNode(second), Vector6{0., 0., 100.0, 0., 0., 0.});
+    RequireStep(beam, "two_beam_joint");
+    return {"two_beam_joint", 1, 0.0, ReadStates(beam, AllNodeIds(beam))};
+}
+
+Dump RunBearingChain() {
+    InterfaceBuilder builder;
+    // mirror_dynamic.bearing_chain_case: the dynamic revolute arrangement.
+    Configure(builder.Solution(), DynamicSolve(1e-3, 1.0, 1e-11, 1e-9, 20));
+
+    BeamOptions data;
+    data.element_order = 6;
+    data.section_refinement = 6;
+    data.mass = kCompositeMass;
+    data.stiffness = kCompositeStiffness;
+    data.ref_axis = StraightAxisX(10.0);
+    const std::size_t body = AddBeamBody(builder, data);
+    const std::size_t ghost = AddGhostBody(builder);
+
+    BeamInterface beam = builder.Build();
+    const std::size_t base = beam.RootNode(ghost);
+    const std::size_t hinge = base + 1;
+    beam.AddConstraint(ConstraintInput::Fixed(base));
+    ConstraintInput revolute = ConstraintInput::RevoluteJoint(base, hinge, Vector3{1., 0., 0.});
+    revolute.derive_offset = false;  // the ghost beam's nodes are not co-located; C++ topology's are
+    revolute.offset = Vector3{0., 0., 0.};
+    beam.AddConstraint(revolute);
+    ConstraintInput joint = ConstraintInput::RigidJoint(hinge, beam.RootNode(body));
+    joint.derive_offset = false;
+    joint.offset = Vector3{0., 0., 0.};
+    beam.AddConstraint(joint);
+
+    beam.SetNodeLoad(beam.TipNode(body), Vector6{0., 0., 1e3, 0., 0., 0.});
+    RequireStep(beam, "bearing_chain");
+
+    std::vector<std::size_t> node_order{base, hinge};  // C++ construction order: base, hinge, beam
+    AppendBodyNodes(beam, body, node_order);
+    return {"bearing_chain", 1, 1e-3, ReadStates(beam, node_order)};
+}
+
+Dump RunHubMultiBlade() {
+    constexpr int kBladeCount = 4;  // mirror_dynamic.HUB_BLADE_COUNTS.back()
+    InterfaceBuilder builder;
+    // mirror_dynamic._hub_model: static, dt = 1, rho_inf = 1, 1e-11 / 1e-9, 20 iterations.
+    Configure(builder.Solution(), StaticSolve(20));
+
+    std::vector<std::size_t> blades;
+    for (int blade = 0; blade < kBladeCount; ++blade) {
+        const double angle = 2.0 * kPi * static_cast<double>(blade) /
+                             static_cast<double>(kBladeCount);
+        BeamOptions data;
+        data.element_order = 6;
+        data.section_refinement = 6;
+        data.mass = kCompositeMass;
+        data.stiffness = kCompositeStiffness;
+        data.ref_axis =
+            StraightAxis({0., 0., 0.}, {std::cos(angle), std::sin(angle), 0.}, 10.0);
+        blades.push_back(AddBeamBody(builder, data));
+    }
+    const std::size_t ghost = AddGhostBody(builder);
+
+    BeamInterface beam = builder.Build();
+    const std::size_t hub = beam.RootNode(ghost);
+    const std::size_t dummy = hub + 1;
+    beam.AddConstraint(ConstraintInput::Fixed(hub));
+    beam.AddConstraint(ConstraintInput::Fixed(dummy));
+    for (const std::size_t blade : blades) {
+        beam.AddConstraint(ConstraintInput::RigidJoint(hub, beam.RootNode(blade)));
+    }
+    for (const std::size_t blade : blades) {
+        beam.SetNodeLoad(beam.TipNode(blade), Vector6{0., 0., 1.0, 0., 0., 0.});
+    }
+    RequireStep(beam, "hub_multi_blade");
+
+    std::vector<std::size_t> node_order{hub};  // C++ construction order: hub, then every blade
+    for (const std::size_t blade : blades) AppendBodyNodes(beam, blade, node_order);
+    return {"hub_multi_blade", 1, 0.0, ReadStates(beam, node_order)};
+}
+
+Dump RunRevoluteJoint() {
+    InterfaceBuilder builder;
+    // mirror_dynamic.revolute_joint_case: the dynamic (well-posed) arrangement.
+    Configure(builder.Solution(), DynamicSolve(1e-3, 1.0, 1e-11, 1e-9, 20));
+
+    BeamOptions data;
+    data.element_order = 4;       // 5 GLL nodes
+    data.section_refinement = 1;  // quadrature_points = 2
+    data.mass = kRevoluteMass;
+    data.stiffness = kRevoluteStiffness;
+    data.ref_axis = StraightAxisX(8.0);  // REVOLUTE_LENGTH
+    const std::size_t body = AddBeamBody(builder, data);
+    const std::size_t ghost = AddGhostBody(builder);
+
+    BeamInterface beam = builder.Build();
+    const std::size_t hub = beam.RootNode(ghost);
+    const std::size_t dummy = hub + 1;
+    beam.AddConstraint(ConstraintInput::Fixed(hub));
+    beam.AddConstraint(ConstraintInput::Fixed(dummy));
+    beam.AddConstraint(
+        ConstraintInput::RevoluteJoint(hub, beam.RootNode(body), Vector3{1., 0., 0.}));
+
+    beam.SetNodeLoad(beam.TipNode(body), Vector6{0., 0., 1e3, 0., 0., 0.});
+    RequireStep(beam, "revolute_joint");
+
+    std::vector<std::size_t> node_order{hub};  // C++ construction order: hub, then beam nodes
+    AppendBodyNodes(beam, body, node_order);
+    return {"revolute_joint", 1, 1e-3, ReadStates(beam, node_order)};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Registry and main
+// ---------------------------------------------------------------------------------------------
+struct CaseEntry {
+    const char* name;
+    Dump (*run)();
+};
+
+const CaseEntry kCases[] = {
+    {"cantilever", RunCantilever},
+    {"composite_bending", RunCompositeBending},
+    {"rollup", RunRollup},
+    {"curved_bending", RunCurvedBending},
+    {"static_load_bisection", RunStaticLoadBisection},
+    {"xval_dynamic_composite", RunDynamicComposite},
+    {"xval_rotating_beam", RunRotatingBeam},
+    {"xval_massless", RunMassless},
+    {"two_beam_joint", RunTwoBeamJoint},
+    {"bearing_chain", RunBearingChain},
+    {"hub_multi_blade", RunHubMultiBlade},
+    {"revolute_joint", RunRevoluteJoint},
+};
+
+void PrintDump(const Dump& dump) {
+    std::cout << std::setprecision(17);
+    std::cout << "case " << dump.name << '\n';
+    std::cout << "steps " << dump.steps << '\n';
+    std::cout << "dt " << dump.dt << '\n';
+    std::cout << "nodes " << dump.rows.size() << '\n';
+    for (const Pose& row : dump.rows) {
+        for (std::size_t component = 0; component < row.size(); ++component) {
+            if (component != 0) std::cout << ' ';
+            std::cout << row[component];
+        }
+        std::cout << '\n';
+    }
+}
+
+void PrintCaseList() {
+    for (const CaseEntry& entry : kCases) std::cout << entry.name << '\n';
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--list") {
+        PrintCaseList();
+        return EXIT_SUCCESS;
+    }
+    if (argc != 2) {
+        std::fprintf(stderr, "usage: %s <case>\n       %s --list\n", argv[0], argv[0]);
+        return 2;
+    }
+    const std::string requested = argv[1];
+    for (const CaseEntry& entry : kCases) {
+        if (requested == entry.name) {
+            try {
+                PrintDump(entry.run());
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "gebt_state_dump: %s: %s\n", entry.name, error.what());
+                return EXIT_FAILURE;
+            }
+            return EXIT_SUCCESS;
+        }
+    }
+    std::fprintf(stderr, "gebt_state_dump: unknown case '%s' (try --list)\n", requested.c_str());
+    return 2;
+}

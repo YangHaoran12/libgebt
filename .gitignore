@@ -11,3 +11,8 @@ xval/kynema/bin/
 .idea/
 *.swp
 .DS_Store
+
+# Python bytecode / pytest cache
+__pycache__/
+*.pyc
+.pytest_cache/

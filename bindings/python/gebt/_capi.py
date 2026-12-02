@@ -50,6 +50,7 @@ __all__ = [
     "load_library",
     "loaded_library_path",
     "abi_version",
+    "make_pose",
 ]
 
 # ---------------------------------------------------------------------------------------------
@@ -631,3 +632,14 @@ def check_status(status: int, what: str, handle=None, system: bool = False) -> N
     detail = text.strip() or "(no detail reported by libgebt)"
     exception = _STATUS_EXCEPTIONS.get(status, GebtError)
     raise exception(f"{what} failed with status {status}: {detail}")
+
+
+# ---------------------------------------------------------------------------------------------
+# Pose conversion: the C ABI's gebt_pose is [x, y, z, qw, qx, qy, qz].
+# ---------------------------------------------------------------------------------------------
+def make_pose(values) -> Pose:
+    """Build a :class:`Pose` from a 7-element sequence ``[x, y, z, qw, qx, qy, qz]``."""
+    pose = Pose()
+    for index in range(7):
+        pose.p[index] = float(values[index])
+    return pose

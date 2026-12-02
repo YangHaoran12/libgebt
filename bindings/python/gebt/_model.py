@@ -224,6 +224,38 @@ class RevoluteJoint(_ConstraintBase):
         return descriptor
 
 
+@dataclass(frozen=True)
+class _ConstraintRecord:
+    """Python-side snapshot of one added constraint: id, kind and initial prescribed pose.
+
+    :meth:`System.set_prescribed` needs the *current* pose because the C ABI's
+    ``gebt_system_set_prescribed`` always takes a complete ``gebt_pose``; the snapshot makes it
+    possible to update only ``u`` or only ``q`` while the other half keeps its stored value.
+    ``prescribed_u``/``prescribed_q`` are ``None`` for the non-prescribed kinds.
+    """
+
+    id: int
+    kind: str
+    prescribed_u: np.ndarray | None = None
+    prescribed_q: np.ndarray | None = None
+
+    def prescribed_pose(self) -> np.ndarray | None:
+        """The cached 7-vector ``[x, y, z, qw, qx, qy, qz]``, or ``None`` if not prescribed."""
+        if self.prescribed_u is None or self.prescribed_q is None:
+            return None
+        return np.concatenate([self.prescribed_u, self.prescribed_q])
+
+
+def _snapshot_constraint(identifier: int, constraint: _ConstraintBase) -> _ConstraintRecord:
+    """Copy the values the C ABI locked in when this descriptor was added."""
+    if isinstance(constraint, Prescribed):
+        return _ConstraintRecord(
+            identifier, "Prescribed", constraint.u.copy(),
+            _unit_or_raw_quaternion(constraint.q),
+        )
+    return _ConstraintRecord(identifier, type(constraint).__name__)
+
+
 # ---------------------------------------------------------------------------------------------
 # Small conversion helpers
 # ---------------------------------------------------------------------------------------------
@@ -245,6 +277,24 @@ def _params_to_c(params: SolutionParams) -> _capi.Params:
 
 def _pose(value, what: str) -> np.ndarray:
     return _floats(value, 7, what)
+
+
+def _normalised_quaternion(value, what: str = "q (quaternion, w first)") -> np.ndarray:
+    """``value`` as a unit quaternion, matching what the C ABI stores (its ``ToQuat`` normalises)."""
+    quaternion = _floats(value, 4, what)
+    norm = float(np.linalg.norm(quaternion))
+    if not np.isfinite(norm) or norm == 0.0:
+        raise ValueError(f"{what} must be a finite, non-zero quaternion, got {list(quaternion)}")
+    return quaternion / norm
+
+
+def _unit_or_raw_quaternion(value) -> np.ndarray:
+    """Normalise when possible; otherwise pass the value through unchanged (C decides)."""
+    quaternion = _floats(value, 4, "q (quaternion, w first)")
+    norm = float(np.linalg.norm(quaternion))
+    if np.isfinite(norm) and norm > 0.0:
+        return quaternion / norm
+    return quaternion
 
 
 def _quadrature_rule(value) -> int:
@@ -333,6 +383,9 @@ class Model:
         self._params = params
         self._h = None
         self._finalized = False
+        # Node counts (element_order + 1) per beam, in add order: the pure-Python body/node map.
+        self._body_node_counts: list[int] = []
+        self._constraints: list[_ConstraintRecord] = []  # model-level constraints, in add order
         descriptor = _params_to_c(params)
         handle = ctypes.c_void_p()
         status = _capi._lib().gebt_model_create(ctypes.byref(descriptor), ctypes.byref(handle))
@@ -342,11 +395,20 @@ class Model:
         self._h = handle
 
     @classmethod
-    def _wrap(cls, handle, params: SolutionParams, finalized: bool) -> "Model":
+    def _wrap(
+        cls,
+        handle,
+        params: SolutionParams,
+        finalized: bool,
+        body_node_counts=(),
+        constraints=(),
+    ) -> "Model":
         model = cls.__new__(cls)
         model._params = params
         model._h = handle
         model._finalized = bool(finalized)
+        model._body_node_counts = [int(count) for count in body_node_counts]
+        model._constraints = list(constraints)
         return model
 
     # -- lifecycle --------------------------------------------------------------------------
@@ -398,6 +460,41 @@ class Model:
     def num_nodes(self) -> int:
         """Number of nodes in the finalized model; ``0`` before finalize."""
         return int(_capi._lib().gebt_model_num_nodes(self._require_handle()))
+
+    @property
+    def num_bodies(self) -> int:
+        """Number of beam bodies added so far (in :meth:`add_beam` order)."""
+        return len(self._body_node_counts)
+
+    def body_node_range(self, body: int) -> tuple[int, int]:
+        """Node id range ``(start, stop)`` owned by beam ``body``, in add order.
+
+        A beam with ``element_order = p`` contributes ``p + 1`` nodes, appended when the beam is
+        added, so the node ids of body ``b`` are ``start .. stop - 1``.  This is the numbering the
+        finalized model and every system use; it is pure Python bookkeeping and therefore also
+        available before :meth:`finalize` (ABI v1 exposes no body/node map of its own).
+        """
+        index = _index(body, "body")
+        if index >= len(self._body_node_counts):
+            raise _capi.GebtRangeError(
+                f"no beam body with index {index} "
+                f"(the model has {len(self._body_node_counts)} bodies)"
+            )
+        start = sum(self._body_node_counts[:index])
+        return start, start + self._body_node_counts[index]
+
+    def body_nodes(self, body: int) -> list[int]:
+        """All node ids of beam ``body`` (``element_order + 1`` ids, ascending)."""
+        start, stop = self.body_node_range(body)
+        return list(range(start, stop))
+
+    def root_node(self, body: int) -> int:
+        """Node id of beam ``body``'s root (first node)."""
+        return self.body_node_range(body)[0]
+
+    def tip_node(self, body: int) -> int:
+        """Node id of beam ``body``'s tip (last node)."""
+        return self.body_node_range(body)[1] - 1
 
     # -- building ---------------------------------------------------------------------------
     def add_beam(
@@ -541,6 +638,7 @@ class Model:
         body = ctypes.c_size_t(0)
         status = _capi._lib().gebt_model_add_beam(handle, ctypes.byref(beam), ctypes.byref(body))
         _capi.check_status(status, "gebt_model_add_beam", handle=handle)
+        self._body_node_counts.append(order + 1)  # element_order p -> p + 1 nodes
         return int(body.value)
 
     def add_constraint(self, constraint) -> int:
@@ -561,6 +659,8 @@ class Model:
             handle, ctypes.byref(descriptor), ctypes.byref(identifier)
         )
         _capi.check_status(status, "gebt_model_add_constraint", handle=handle)
+        record = _snapshot_constraint(int(identifier.value), constraint)
+        self._constraints.append(record)
         return int(identifier.value)
 
     # -- freeze & derive --------------------------------------------------------------------
@@ -579,17 +679,19 @@ class Model:
         _capi.check_status(status, "gebt_system_create", system=True)
         if not out.value:
             raise _capi.GebtError("gebt_system_create returned no handle")
-        return System._wrap(out)
+        return System._wrap(out, self._constraints)
 
     def clone(self) -> "Model":
-        """Deep-copy the model (including its frozen flag and constraint list)."""
+        """Deep-copy the model (including its frozen flag, bodies and constraint list)."""
         handle = self._require_handle()
         out = ctypes.c_void_p()
         status = _capi._lib().gebt_model_clone(handle, ctypes.byref(out))
         _capi.check_status(status, "gebt_model_clone", handle=handle)
         if not out.value:
             raise _capi.GebtError("gebt_model_clone returned no handle")
-        return Model._wrap(out, self._params, self._finalized)
+        return Model._wrap(
+            out, self._params, self._finalized, self._body_node_counts, self._constraints
+        )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -603,12 +705,23 @@ class System:
     accumulates.  Loads are global-frame ``[Fx, Fy, Fz, Mx, My, Mz]``.
     """
 
-    def __init__(self, handle) -> None:
+    def __init__(self, handle, constraints=()) -> None:
         self._h = handle
+        # Cached per-constraint prescribed poses: gebt_system_set_prescribed always takes a full
+        # pose, so Python remembers the last commanded [u3, q4] and only replaces the halves the
+        # caller passes.  Initial values are the ones the Prescribed descriptors were added with.
+        self._prescribed: dict[int, np.ndarray] = {}
+        self._constraint_kinds: dict[int, str] = {}
+        for record in constraints:
+            self._constraint_kinds[record.id] = record.kind
+            pose = record.prescribed_pose()
+            if pose is not None:
+                self._prescribed[record.id] = pose
+        self._saved_prescribed: dict[int, np.ndarray] | None = None
 
     @classmethod
-    def _wrap(cls, handle) -> "System":
-        return cls(handle)
+    def _wrap(cls, handle, constraints=()) -> "System":
+        return cls(handle, constraints)
 
     # -- lifecycle --------------------------------------------------------------------------
     def _require_handle(self):
@@ -783,6 +896,71 @@ class System:
             raise _capi.GebtStateError("System has no nodes")
         self.set_node_load(count - 1, loads)
 
+    # -- prescribed motion ------------------------------------------------------------------
+    def set_prescribed(self, constraint_id: int, u=None, q=None) -> None:
+        """Drive one ``gebt.Prescribed`` constraint to a new enforced pose.
+
+        ``constraint_id`` is the **model-level** id returned by
+        ``Model.add_constraint(gebt.Prescribed(...))`` (constraints are numbered in add order).
+        The C ABI takes a complete pose, so the components not passed here keep their cached
+        value, starting from the ``u``/``q`` the :class:`Prescribed` descriptor was added with.
+
+        Parameters
+        ----------
+        constraint_id : int
+            Model constraint id of a ``Prescribed`` constraint.  Any other kind raises
+            :class:`gebt.GebtRangeError` (an ``IndexError``/``ValueError``).
+        u : sequence of 3 floats, optional
+            Displacement increment relative to the reference node position.
+        q : sequence of 4 floats, optional
+            Quaternion ``[w, x, y, z]``; normalised before it reaches C (as the C side does).
+            As a shorthand, ``u`` may instead be a complete 7-element
+            ``[x, y, z, qw, qx, qy, qz]`` pose when ``q`` is omitted.
+        """
+        handle = self._require_handle()
+        identifier = _index(constraint_id, "constraint")
+        if q is None and u is not None:
+            full_pose = np.ascontiguousarray(u, dtype=np.float64).reshape(-1)
+            if full_pose.size == 7:
+                self.set_prescribed(identifier, u=full_pose[0:3], q=full_pose[3:7])
+                return
+        pose = self._prescribed.get(identifier)
+        if pose is None:
+            kind = self._constraint_kinds.get(identifier)
+            if kind is None:
+                raise _capi.GebtRangeError(
+                    f"no model constraint with id {identifier} "
+                    f"(the model has {len(self._constraint_kinds)})"
+                )
+            raise _capi.GebtRangeError(
+                f"constraint {identifier} is a {kind} constraint; only a Prescribed constraint "
+                "takes a prescribed pose"
+            )
+        pose = pose.copy()
+        if u is not None:
+            pose[0:3] = _floats(u, 3, "u")
+        if q is not None:
+            pose[3:7] = _normalised_quaternion(q)
+        descriptor = _capi.make_pose(pose)
+        status = _capi._lib().gebt_system_set_prescribed(
+            handle, identifier, ctypes.byref(descriptor)
+        )
+        _capi.check_status(
+            status, "gebt_system_set_prescribed", handle=handle, system=True
+        )
+        self._prescribed[identifier] = pose
+
+    def prescribed_pose(self, constraint_id: int) -> np.ndarray:
+        """The pose :meth:`set_prescribed` would keep for the components it is not given."""
+        identifier = _index(constraint_id, "constraint")
+        pose = self._prescribed.get(identifier)
+        if pose is None:
+            kind = self._constraint_kinds.get(identifier, "unknown")
+            raise _capi.GebtRangeError(
+                f"constraint {identifier} has no cached prescribed pose ({kind})"
+            )
+        return pose.copy()
+
     # -- state ------------------------------------------------------------------------------
     def read_node_states(self, out=None) -> np.ndarray:
         """Copy the node states into ``out`` (or a new ``(num_nodes,)`` structured array).
@@ -856,12 +1034,22 @@ class System:
         handle = self._require_handle()
         status = _capi._lib().gebt_system_save(handle)
         _capi.check_status(status, "gebt_system_save", handle=handle, system=True)
+        # The C save slot includes the prescribed values, so mirror it to keep set_prescribed's
+        # "unspecified component keeps its current value" contract after a restore.
+        self._saved_prescribed = {
+            identifier: pose.copy() for identifier, pose in self._prescribed.items()
+        }
 
     def restore(self) -> None:
         """Restore the state saved by the last :meth:`save` (raises if never saved)."""
         handle = self._require_handle()
         status = _capi._lib().gebt_system_restore(handle)
         _capi.check_status(status, "gebt_system_restore", handle=handle, system=True)
+        if self._saved_prescribed is not None:
+            self._prescribed = {
+                identifier: pose.copy()
+                for identifier, pose in self._saved_prescribed.items()
+            }
 
 
 # ---------------------------------------------------------------------------------------------
@@ -951,6 +1139,12 @@ class Simulation:
 
     def set_tip_load(self, loads) -> None:
         self.system.set_tip_load(loads)
+
+    def set_prescribed(self, constraint_id: int, u=None, q=None) -> None:
+        self.system.set_prescribed(constraint_id, u=u, q=q)
+
+    def prescribed_pose(self, constraint_id: int) -> np.ndarray:
+        return self.system.prescribed_pose(constraint_id)
 
     def read_node_states(self, out=None) -> np.ndarray:
         return self.system.read_node_states(out=out)

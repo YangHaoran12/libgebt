@@ -419,6 +419,12 @@ add_executable(gebt_model_check tests/model_check.cpp)
 target_link_libraries(gebt_model_check PRIVATE gebt)
 add_test(NAME model_check COMMAND gebt_model_check)
 
+# Cross-language parity dump for the Python API mirror (bindings/python/tests/test_parity.py):
+# rebuilds each mirrored case through the gebt::api facade and prints the final state in exactly
+# the CaseRun.to_text() format.  NOT a ctest: the Python parity test builds and invokes it.
+add_executable(gebt_state_dump tests/state_dump.cpp)
+target_link_libraries(gebt_state_dump PRIVATE gebt)
+
 # ==============================================================================
 # Build summary
 # ==============================================================================
