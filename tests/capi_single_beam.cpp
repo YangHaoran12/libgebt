@@ -7,8 +7,8 @@
 // 5-point Gauss-Legendre over the whole beam, uniform section, transverse tip force 150,
 // dt = 0.005, rho_inf = 0, max 15 Newton iterations, atol 1e-7, rtol 1e-5, 200 steps (1 s).
 //
-// tests/xval_dynamic_composite.cpp does it through the low-level API, tests/api_single_beam.cpp
-// through the C++ facade, and this test through the C ABI: the whole chain -- C structs ->
+// tests/xval_dynamic_composite.cpp does it through the low-level API, the api_constraints test
+// covers the C++ facade, and this test does it through the C ABI: the whole chain -- C structs ->
 // gebt::api builders -> reference-line fit -> WholeBeam/GaussLegendre quadrature -> constraints ->
 // generalized-alpha -- has to come out the same, or the comparison fails. The acceptance criterion
 // is the mixed one recorded in the golden header: |actual - golden| <= atol + rtol * |golden|

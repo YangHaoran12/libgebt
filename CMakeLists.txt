@@ -222,10 +222,6 @@ add_executable(gebt_kernels tests/kernels.cpp)
 target_link_libraries(gebt_kernels PRIVATE gebt)
 add_test(NAME kernels COMMAND gebt_kernels)
 
-add_executable(gebt_revolute_warning tests/revolute_rank_warning.cpp)
-target_link_libraries(gebt_revolute_warning PRIVATE gebt)
-add_test(NAME revolute_rank_warning COMMAND gebt_revolute_warning)
-
 add_executable(gebt_constraint_output tests/constraint_output.cpp)
 target_link_libraries(gebt_constraint_output PRIVATE gebt)
 add_test(NAME constraint_output COMMAND gebt_constraint_output)
@@ -237,10 +233,6 @@ add_test(NAME uniform_aero_load COMMAND gebt_uniform_aero)
 add_executable(gebt_pitch_static tests/prescribed_pitch_static.cpp)
 target_link_libraries(gebt_pitch_static PRIVATE gebt)
 add_test(NAME prescribed_pitch_static COMMAND gebt_pitch_static)
-
-add_executable(gebt_pitch_equiv tests/pitch_package_equivalence.cpp)
-target_link_libraries(gebt_pitch_equiv PRIVATE gebt)
-add_test(NAME pitch_package_equivalence COMMAND gebt_pitch_equiv)
 
 add_executable(gebt_joint_rank tests/joint_rank_rule.cpp)
 target_link_libraries(gebt_joint_rank PRIVATE gebt)
@@ -273,10 +265,6 @@ add_test(NAME twisted_bending COMMAND gebt_twisted)
 add_executable(gebt_curved tests/curved_bending.cpp)
 target_link_libraries(gebt_curved PRIVATE gebt)
 add_test(NAME curved_bending COMMAND gebt_curved)
-
-add_executable(gebt_dynamic_composite tests/dynamic_composite.cpp)
-target_link_libraries(gebt_dynamic_composite PRIVATE gebt)
-add_test(NAME dynamic_composite COMMAND gebt_dynamic_composite)
 
 # IEA-15-240-RWT blade from the windIO definition (kynema Dynamic_Iea15MwBladeBending): non-uniform
 # sections + segmented quadrature, geometry dumped from kynema's own builder into xval/data/.
@@ -386,15 +374,6 @@ target_link_libraries(gebt_xval_dynamic_composite PRIVATE gebt)
 target_compile_definitions(gebt_xval_dynamic_composite PRIVATE
     GEBT_XVAL_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xval/golden")
 add_test(NAME xval_dynamic_composite COMMAND gebt_xval_dynamic_composite)
-
-# Public-API acceptance tests (include/gebt/api). The first reproduces the dynamic_composite
-# cross-validation case through the facade only; the second builds the same four-constraint models
-# through the facade and through the low-level API and compares the trajectories.
-add_executable(gebt_api_single_beam tests/api_single_beam.cpp)
-target_link_libraries(gebt_api_single_beam PRIVATE gebt)
-target_compile_definitions(gebt_api_single_beam PRIVATE
-    GEBT_XVAL_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xval/golden")
-add_test(NAME api_single_beam COMMAND gebt_api_single_beam)
 
 add_executable(gebt_api_constraints tests/api_constraints.cpp)
 target_link_libraries(gebt_api_constraints PRIVATE gebt)

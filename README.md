@@ -12,10 +12,10 @@ it. The Python wrapper itself is still planned; its shape is sketched in
 ## Status
 
 The numerical core is implemented and reproduces kynema-fmb's golden regression data.
-`ctest` is **40/40** green on a Release build, in ~2.3 s for the whole suite. Release is
+`ctest` is **36/36** green on a Release build, in ~2.3 s for the whole suite. Release is
 required: with `-O0` the same suite is roughly 100× slower.
 
-### Core regressions (21)
+### Core regressions (18)
 
 The "kynema source" column names files in the kynema-fmb source tree at commit
 `be5bd1b` — the version installed by spack at
@@ -31,12 +31,11 @@ working copy is kept in this repository; fetch the sources from
 | `rollup` | `verification/static_isotropic_beam_rollup.cpp` | **full circular rollup under a pure tip moment**, 1e-12 |
 | `twisted_bending` | `verification/static_twisted_composite_beam_bending.cpp` | 90 deg reference twist, 3 components to **5.4e-15** |
 | `curved_bending` | `verification/static_curved_composite_beam_bending.cpp` | circular-arc beam, F=600 reached by load bisection, **1e-13** |
-| `dynamic_composite` | `verification/dynamic_composite_beam_bending.cpp` | 200 dynamic steps vs BeamDyn reference, all within the 20% band |
 | `kernels` | — | axial `EA·du/L`, symmetric mass, offset-CG gravity, configurational tangent vs finite differences, gyroscopic gating |
 
-The other 13 core tests cover constraints, joints, load bisection, pitch/aero-load packages
-and multi-blade hubs: `revolute_rank_warning`, `constraint_output`, `uniform_aero_load`,
-`prescribed_pitch_static`, `pitch_package_equivalence`, `joint_rank_rule`,
+The other 12 core tests cover constraints, joints, load bisection, pitch/aero-load packages
+and multi-blade hubs: `constraint_output`, `uniform_aero_load`,
+`prescribed_pitch_static`, `joint_rank_rule`,
 `bearing_chain`, `hub_multi_blade`, `revolute_joint`, `static_load_bisection`,
 `two_beam_joint`, `constraint_jacobian`, `model_check`.
 
@@ -45,22 +44,21 @@ and multi-blade hubs: `revolute_rank_warning`, `constraint_output`, `uniform_aer
 `xval/` holds trajectories produced by kynema-fmb itself (`xval/golden/*.tsv`, with the
 generators under `xval/kynema/`) and compares libgebt step by step on the same case with
 the criterion `|Δ| ≤ atol + rtol·|golden|` — not a loose BeamDyn band. Fourteen cases run
-in ctest; representative worst deviations are `dynamic_composite` **5.3e-10** (200 steps),
+in ctest; representative worst deviations are `xval_dynamic_composite` **5.3e-10** (200 steps),
 `iea15mw` **1.3e-9** (real blade geometry, non-uniform sections) and `heavy_top`
 **2.5e-13** (2 s / 10000 steps). Provenance, per-case tolerances and the regeneration
 workflow are in [xval/README.md](xval/README.md).
 
-### API / C ABI (5)
+### API / C ABI (4)
 
 | test | what it proves |
 |---|---|
-| `api_single_beam` | the `gebt::api` facade reproduces the `dynamic_composite` golden (5.3e-10) |
-| `api_constraints` | Fixed / Prescribed / RigidJoint / RevoluteJoint through the facade are bit-identical to the low-level construction |
+| `api_constraints` | Fixed / Prescribed / RigidJoint / RevoluteJoint through the facade are bit-identical to the low-level construction; also the cubic reference-line fit |
 | `capi_single_beam` | the same golden through the C ABI |
 | `capi_contract` | status codes, model freeze, independent systems, save/restore, the four constraint kinds |
 | `capi_header_c11` | `gcc -std=c11 -fsyntax-only` accepts the pure C11 header |
 
-Total: **40/40** (`21` core + `14` cross-validation + `5` API/C ABI).
+Total: **36/36** (`18` core + `14` cross-validation + `4` API/C ABI).
 
 Build with CMake 3.21 or later, a C++20 compiler and Eigen 5.x:
 

@@ -5,7 +5,7 @@
 > **基线时点（数据采集于 2026-11-30）**：下文的"`api/` 零实现、无 C 符号、81 个 `gebt::` 符号外泄"
 > 是起草时实测的状态，选型结论（ctypes over C ABI）不因此改变。实现后：`gebt::api` 门面
 > （`src/api/`）与 C ABI v1（`include/gebt/gebt_c.h`、`src/api/c_api.cpp`）均已实现，`ctest`
-> 40/40；导出符号数与 `install()`/SONAME 状态已变化，打包时需重新统计，不沿用本文数字。
+> 36/36（测试清理后；原 40/40）；导出符号数与 `install()`/SONAME 状态已变化，打包时需重新统计，不沿用本文数字。
 
 **事实基线（2026-11-30 实测）：`bindings/python/gebt.py` 38 行，只有 `CDLL` 查找器（`GEBT_LIB` → `build/libgebt.so` → `find_library("gebt")`，`gebt.py:14-27`），无 C 符号可用；`include/gebt/api/*` 共 1274 行、零实现（`nm -D libgebt.so` 中 `gebt::api` 符号数为 0）；`CMakeLists.txt` 有 `BUILD_SHARED_LIBS`（L16）但**无任何 `install()` 规则**，`project()` 无 `VERSION`（L2），生成的 SONAME 为无版本 `libgebt.so`，并有 81 个 `gebt::` C++ 符号与 Eigen 模板外泄；14 个 `xval/golden/*.tsv` 与 14 个 `tests/xval_*.cpp` 一一对应。
 

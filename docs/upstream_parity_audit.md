@@ -8,7 +8,7 @@
 >
 > **状态更新（2026-12-01）**：§0 第 6 条与 §7 的"API 对齐目前是纸面"已被后续实现更新：
 > `gebt::api` 门面与 C ABI v1 已实现（`src/api/`、`include/gebt/gebt_c.h`），`ctest` 现为
-> **40/40**（21 核心 + 14 xval + 5 API/C ABI，见 [../README.md](../README.md)）；§11 结尾的
+> **36/36**（18 核心 + 14 xval + 4 API/C ABI，见 [../README.md](../README.md)）；§11 结尾的
 > 35/35 是当时数字。其余审计结论、判据与判类不变。
 
 ---
@@ -68,7 +68,7 @@ libgebt 原实现 `src/solver/constraints.cpp:84-87` 折成 `Log(R_t (R_c R_b)�
 - `R_t = R_c R_b` 时残差 `6.6e-2 rad`（应拒绝）——直接锁住这次的顺序错误；
 - 目标转动块、基节点位置-转动块、基节点转动块的解析梯度 vs 中心差分均 `< 1.1e-9`（含非单位轴 `(0,2,0)`）。
 
-**为什么以前没被发现**：libgebt 原有的 pitch 测试（`prescribed_pitch_static`、`pitch_package_equivalence`、`bearing_chain`）里基节点姿态恒为 `R_b = I`，两种顺序退化为同一个式子。`test_rotating_beam` 的 `CompoundRotationControlConstraint`（上游 `test_rotating_beam.cpp:569-629`）正是基节点带方位角的用例——把它移植进来即是端到端验证。
+**为什么以前没被发现**：libgebt 原有的 pitch 测试（`prescribed_pitch_static`、`bearing_chain`；`pitch_package_equivalence` 当时也存在，后并入前者并删除）里基节点姿态恒为 `R_b = I`，两种顺序退化为同一个式子。`test_rotating_beam` 的 `CompoundRotationControlConstraint`（上游 `test_rotating_beam.cpp:569-629`）正是基节点带方位角的用例——把它移植进来即是端到端验证。
 
 ---
 
@@ -150,7 +150,7 @@ libgebt 原实现 `src/solver/constraints.cpp:84-87` 折成 `Log(R_t (R_c R_b)�
 
 | case | 上游出处 | 步数 × 列 | 实测 max&#124;Δ&#124; | 判据 (atol, rtol) | 余量 |
 |---|---|---|---|---|---|
-| `dynamic_composite` | `verification/dynamic_composite_beam_bending.cpp:13-93` | 200 × 7 | 5.33e-10 | 1e-8, 1e-6 | 19× |
+| `xval_dynamic_composite`（原 `dynamic_composite`） | `verification/dynamic_composite_beam_bending.cpp:13-93` | 200 × 7 | 5.33e-10 | 1e-8, 1e-6 | 19× |
 | `rotating_beam_step_convergence` | `test_rotating_beam.cpp:265-340` | 10 × 42 | 4.67e-16 | 1e-12, 1e-9 | 2000× |
 | `rotating_beam_rotation_control` | `test_rotating_beam.cpp:499-567` | 10 × 49 | 1.38e-12 | 1e-10, 1e-8 | 70× |
 | `rotating_beam_massless` | `test_rotating_beam.cpp:426-497` | 10 × 49 | 1.28e-15 | 1e-10, 1e-8 | 78000× |
@@ -193,7 +193,7 @@ azimuth 的复合（§3 顺序修复的端到端守卫）。
 | 4 | ~~`test_precession`~~ ✅、~~`test_masses.ExternalForce`~~ ✅ | 自由刚体、外部节点载荷 | **已完成**（`MassElement` 本轮实现） | kynema golden（逐轨迹，1e-16~1e-17） |
 | 5 | ~~`dynamic_heavy_top`~~ ✅、~~`test_spring_mass_system`~~ ✅ | 球铰 + 重力、弹簧-质量 | **已完成**（3 行球铰、`SpringElement` 本轮实现） | kynema golden（2.5e-13 / 1.9e-15） |
 | 6 | ~~`test_beam_damping`~~ ✅ | 刚度比例阻尼 | **已完成**（`ExtractSystemMatrices` 本轮实现；初速度随 golden 以 `# vector` 保存并交叉校验） | 实测 ζ 相对 1.5e-4（tol 4e-4）、ω 相对 1.2e-9（tol 1e-6），轨迹 2.9e-16 |
-| — | 已有 `cantilever`、`dynamic_composite` | 基线 | — | 保留 |
+| — | 已有 `cantilever`（基线） | 基线 | — | 保留 |
 
 > 说明：`test_rotating_beam` 的子用例 golden 已内联在上游测试里（同一实现自比），我们仍需再用 kynema 本体跑一份逐轨迹 golden——两套判据互补：内联值证明"落点与上游一致"，golden 证明"逐步轨迹与上游一致"。
 

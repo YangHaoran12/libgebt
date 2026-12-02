@@ -114,10 +114,10 @@ gebt_system_num_nodes / num_constraint_rows / time / time_step_index
   （`gebt_beam_input`/`gebt_section`），删除为凑固定布局而加的 `reserved` 字段；v1 只承诺 64 位
   平台。尺寸随之重算：`gebt_header` 16、`gebt_section` 600、`gebt_beam_input` 352、`gebt_params`
   96、`gebt_step_result` 80、`gebt_constraint` 152（`gebt_constraint` 同时补上版本头）；
-  `_Static_assert`/`static_assert`、两个 capi 测试与四份设计文档已同步，`ctest` 40/40。
+  `_Static_assert`/`static_assert`、两个 capi 测试与四份设计文档已同步，`ctest` 36/36。
 - **2026-12-01**：C ABI v1 已实现：`include/gebt/gebt_c.h` + `src/api/c_api.cpp`（两级 handle、
   边界单点 `Guard` 异常转码、per-handle 两段式 `last_error`、`finalize` 冻结、system 独立构建与
-  约束重放）。`ctest` 40/40：`capi_single_beam` 经 C ABI 复现 `dynamic_composite` golden
+  约束重放）。`ctest` 36/36：`capi_single_beam` 经 C ABI 复现 `dynamic_composite` golden
   （最差 5.33e-10），`capi_contract` 覆盖码表/冻结/多 system 独立/save-restore/4 种约束，
   `capi_header_c11` 用 `gcc -std=c11 -fsyntax-only` 验证纯 C 头。下一步：Python ctypes。
 

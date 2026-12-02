@@ -1062,6 +1062,104 @@ bool RunSurfaceChecks() {
     return ok;
 }
 
+
+// The reference-line fit is the piece of the facade a straight beam cannot test: a straight axis
+// only ever produces q0 = identity. This checks the fit on a CUBIC reference line, which a
+// four-keypoint least-squares fit reproduces exactly, in both branches of the fitting code
+// (keypoints projected onto the element basis, and keypoints fitted directly when there are at
+// least as many of them as nodes):
+//   * every node position must be the cubic at that node's parametric location;
+//   * q0 must rotate material axis 1 onto the analytic tangent -- i.e. the reference orientation
+//     comes from the fitted tangent, and the material 1-axis is the beam tangent.
+// (Moved here from the retired api_single_beam acceptance test.)
+gebt::api::Matrix6 FitMass() {
+    gebt::api::Matrix6 m{};
+    m[0][0] = m[1][1] = m[2][2] = 8.538e-2;
+    m[3][3] = 1.4433e-2;
+    m[4][4] = 0.4097e-2;
+    m[5][5] = 1.0336e-2;
+    return m;
+}
+
+gebt::api::Matrix6 FitStiffness() {
+    gebt::api::Matrix6 c{};
+    c[0][0] = 1368.17e3;
+    c[1][1] = 88.56e3;
+    c[2][2] = 38.78e3;
+    c[3][3] = 16.9600e3;
+    c[3][4] = 17.6100e3;
+    c[3][5] = -0.3510e3;
+    c[4][3] = 17.6100e3;
+    c[4][4] = 59.1200e3;
+    c[4][5] = -0.3700e3;
+    c[5][3] = -0.3510e3;
+    c[5][4] = -0.3700e3;
+    c[5][5] = 141.470e3;
+    return c;
+}
+
+bool CheckReferenceLineFit() {
+    const auto curve = [](double s) {
+        return gebt::api::Vector3{10. * s, 3. * s * s, 1.5 * s * s * s};
+    };
+    const auto tangent = [](double s) {
+        return gebt::api::Vector3{10., 6. * s, 4.5 * s * s};
+    };
+
+    bool ok = true;
+    std::printf("api constraints: reference-line fit on a cubic axis\n");
+    for (const std::size_t order : {std::size_t{8}, std::size_t{3}}) {
+        gebt::api::InterfaceBuilder builder;
+        builder.Solution().EnableStaticSolve().SetTolerances(1e-11, 1e-9);
+        auto& beam = builder.Beam(0);
+        beam.SetElementOrder(order);
+        for (int k = 0; k < 4; ++k) {
+            const double s = static_cast<double>(k) / 3.;
+            beam.AddRefAxisPoint(s, curve(s));
+        }
+        beam.AddSection(0., FitMass(), FitStiffness())
+            .AddSection(1., FitMass(), FitStiffness());
+        const auto built = builder.Build();
+
+        const auto body = built.GetBody(0);
+        if (body.node_ids.size() != order + 1) {
+            std::printf("  FAILED: order %zu produced %zu nodes\n", order, body.node_ids.size());
+            ok = false;
+            continue;
+        }
+        double worst_position = 0.;
+        double worst_tangent = 0.;
+        for (std::size_t node = 0; node < body.node_ids.size(); ++node) {
+            const double s = 0.5 * (body.node_xi[node] + 1.);
+            const auto data = built.GetNode(body.node_ids[node]);
+            const auto expected = curve(s);
+            for (std::size_t c = 0; c < 3; ++c) {
+                worst_position =
+                    std::max(worst_position, std::abs(data.position[c] - expected[c]));
+            }
+            // Before the first step r = identity, so q_total = q0. The first column of R(q0) is
+            // the material 1-axis expressed in the global frame, and it must be the tangent.
+            const double w = data.position[3];
+            const double x = data.position[4];
+            const double y = data.position[5];
+            const double z = data.position[6];
+            const gebt::api::Vector3 axis1{w * w + x * x - y * y - z * z, 2. * (x * y + w * z),
+                                          2. * (x * z - w * y)};
+            const auto t = tangent(s);
+            const double norm = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+            for (std::size_t c = 0; c < 3; ++c) {
+                worst_tangent = std::max(worst_tangent, std::abs(axis1[c] - t[c] / norm));
+            }
+        }
+        const bool pass = worst_position < 1e-12 && worst_tangent < 1e-9;
+        std::printf(
+            "  %zu-node element: max |position - cubic| = %.2e, max |q0 e1 - tangent| = %.2e  %s\n",
+            order + 1, worst_position, worst_tangent, pass ? "PASS" : "FAIL");
+        ok &= pass;
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1073,6 +1171,7 @@ int main() {
     ok &= RunRootPlacement();
     ok &= RunTwistEquivalence();
     ok &= RunSegmentedQuadrature();
+    ok &= CheckReferenceLineFit();
     ok &= RunSurfaceChecks();
 
     std::printf("\napi constraints: %s\n", ok ? "ALL OK" : "FAILED");

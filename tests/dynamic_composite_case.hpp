@@ -1,7 +1,7 @@
 #pragma once
-// The dynamic_composite case, in one place, because two tests drive it:
-//   tests/dynamic_composite.cpp      - kynema-fmb's own assertion (BeamDyn reference, 20% tol)
-//   tests/xval_dynamic_composite.cpp - machine-level cross-check against kynema-fmb itself
+// The dynamic_composite case, in one place. The machine-level cross-check is
+//   tests/xval_dynamic_composite.cpp - against kynema-fmb itself (the old core
+//   tests/dynamic_composite.cpp, which compared with BeamDyn at 20%, was retired as redundant).
 //
 // Case source: kynema-fmb tests/regression_tests/regression/verification/
 //   dynamic_composite_beam_bending.cpp:13-93

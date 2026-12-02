@@ -5,9 +5,9 @@
 // xval/kynema/gen_dynamic_composite.cpp driving kynema-fmb through its public library
 // interface. See xval/README.md for provenance and how to regenerate.
 //
-// What this adds over tests/dynamic_composite.cpp: that test compares against BeamDyn values at
-// 20 times with a 20% tolerance, which passes even if the port is systematically off by a few
-// percent. This one pins agreement with kynema-fmb to ~1e-8 absolute over the whole 200-step
+// What this adds over the retired core tests/dynamic_composite.cpp: that test compared against
+// BeamDyn values at 20 times with a 20% tolerance, which passed even if the port was systematically
+// off by a few percent. This one pins agreement with kynema-fmb to ~1e-8 absolute over the whole 200-step
 // trajectory (measured worst case 5.3e-10; see xval/README.md).
 #include <cmath>
 #include <cstdio>
