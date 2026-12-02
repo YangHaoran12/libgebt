@@ -16,7 +16,7 @@
 // The error contract of the new entry points is covered too: a malformed descriptor header is a -1,
 // an out-of-range node / unknown model constraint index is a -2, a spring from a node to itself is a
 // -1 at finalize (the facade validates mass/spring node ids in Build(), i.e. in our finalize, since
-// beam nodes are only numbered there), and an unknown constraint kind (5) is rejected with -1.
+// beam nodes are only numbered there), and an unknown constraint kind (7) is rejected with -1.
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -742,7 +742,8 @@ void RunRotationControl() {
         }
     }
 
-    // (c) An unknown kind (5) is a descriptor error, rejected by add_constraint with -1.
+    // (c) An unknown kind (7; 5/6 are the v1.2 spherical / torque kinds) is a descriptor error,
+    // rejected by add_constraint with -1.
     {
         Model model;
         CHECK(gebt_model_create(nullptr, &model.handle) == GEBT_OK);
@@ -753,7 +754,7 @@ void RunRotationControl() {
         gebt_constraint bad{};
         bad.h.struct_size = sizeof bad;
         bad.h.abi_version = GEBT_ABI_VERSION;
-        bad.kind = 5u;
+        bad.kind = 7u;
         bad.node_a = node_id;
         std::size_t id = 99u;
         CHECK(gebt_model_add_constraint(model.handle, &bad, &id) == GEBT_INVALID_ARGUMENT);
@@ -762,12 +763,12 @@ void RunRotationControl() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Case 4: the new / changed descriptors are the frozen v1.1 sizes
+// Case 4: the new / changed descriptors are the frozen v1.2 sizes
 // ---------------------------------------------------------------------------------------------
 void RunVersionAndLayout() {
-    Section("v1.1 version, descriptor sizes and offsets");
+    Section("v1.2 version, descriptor sizes and offsets");
     CHECK(gebt_abi_version() == GEBT_ABI_VERSION);
-    CHECK(GEBT_ABI_VERSION == 0x00010001u);
+    CHECK(GEBT_ABI_VERSION == 0x00010002u);
     CHECK(sizeof(gebt_header) == 16);
     CHECK(sizeof(gebt_node_input) == 216);
     CHECK(sizeof(gebt_node_data) == 264);
@@ -776,10 +777,13 @@ void RunVersionAndLayout() {
     CHECK(sizeof(gebt_mass_element) == 312);
     CHECK(sizeof(gebt_spring_element) == 48);
     CHECK(sizeof(gebt_params) == 96);
-    CHECK(sizeof(gebt_beam_input) == 360);
+    CHECK(sizeof(gebt_beam_input) == 384);  // v1.2: 360 -> 384 (reference twist arrays)
     CHECK(sizeof(gebt_step_result) == 80);
 
     CHECK(offsetof(gebt_beam_input, root_velocity_sets_acceleration) == 352);
+    CHECK(offsetof(gebt_beam_input, ref_twist_s) == 360);
+    CHECK(offsetof(gebt_beam_input, ref_twist) == 368);
+    CHECK(offsetof(gebt_beam_input, n_twist) == 376);
     CHECK(offsetof(gebt_constraint, control) == 152);
     CHECK(offsetof(gebt_mass_element, node) == 16);
     CHECK(offsetof(gebt_mass_element, M_star) == 24);

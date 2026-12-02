@@ -17,8 +17,11 @@
 // element_order / section_refinement / sections / damping / root / loads / parameters, the same
 // standalone nodes for the v1.1 mass/spring/rotation-control cases, and the same ghost-beam device
 // for the three joint cases that predate ABI v1.1 (both ends materialise those massless nodes as a
-// zero-mass, zero-stiffness beam, so the two models stay structurally identical).  Only the final
-// displacement rows are printed, in the node order the mirror reports.
+// zero-mass, zero-stiffness beam, so the two models stay structurally identical).  The v1.2 cases
+// (heavy top, generator torque, beam damping) use the v1.2 facade equivalents -- AddNode with
+// v0/vd0, ConstraintInput::SphericalJoint / RevoluteJointTorque, and GetMassMatrix /
+// GetStiffnessMatrix + SetNodeVelocity -- exactly like the Python mirror uses the v1.2 C ABI.
+// Only the final displacement rows are printed, in the node order the mirror reports.
 //
 // STATE CONVENTION
 // ----------------
@@ -31,6 +34,7 @@
 // USAGE
 //   ./gebt_state_dump <case>     # one case, CaseRun.to_text() format on stdout
 //   ./gebt_state_dump --list     # supported case names, one per line
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -40,6 +44,9 @@
 #include <string>
 #include <vector>
 
+#include <Eigen/Dense>
+#include <Eigen/Eigenvalues>
+
 #include "gebt/api/gebt.hpp"
 
 namespace {
@@ -47,6 +54,7 @@ namespace {
 using gebt::api::BeamBuilder;
 using gebt::api::BeamInterface;
 using gebt::api::ConstraintInput;
+using gebt::api::DenseMatrix;
 using gebt::api::InterfaceBuilder;
 using gebt::api::Matrix6;
 using gebt::api::NodeInput;
@@ -183,6 +191,41 @@ constexpr double kSpringUndeformedLength = 0.0;
 constexpr int kSpringSteps = 1000;
 constexpr double kSpringMassX = 2.0;
 
+// mirror_dynamic.HEAVY_TOP_MASS: m = 15, J = diag(0.234375, 0.46875, 0.234375)
+// (tests/heavy_top_case.hpp:27-31).  Material frame == global frame (q0 is the identity).
+const Matrix6 kHeavyTopMass{{
+    {15., 0., 0., 0., 0., 0.},
+    {0., 15., 0., 0., 0., 0.},
+    {0., 0., 15., 0., 0., 0.},
+    {0., 0., 0., 0.234375, 0., 0.},
+    {0., 0., 0., 0., 0.46875, 0.},
+    {0., 0., 0., 0., 0., 0.234375},
+}};
+
+// mirror_dynamic.BEAM_DAMPING_MASS / BEAM_DAMPING_STIFFNESS / BEAM_DAMPING_MU
+// (tests/xval_beam_damping.cpp:24-49; the stiffness is DIAGONAL on purpose so mu is exercised
+// per direction).
+const Matrix6 kBeamDampingMass{{
+    {8.538e-2, 0., 0., 0., 0., 0.},
+    {0., 8.538e-2, 0., 0., 0., 0.},
+    {0., 0., 8.538e-2, 0., 0., 0.},
+    {0., 0., 0., 1.4433e-2, 0., 0.},
+    {0., 0., 0., 0., 0.40972e-2, 0.},
+    {0., 0., 0., 0., 0., 1.0336e-2},
+}};
+const Matrix6 kBeamDampingStiffness{{
+    {1368.17e3, 0., 0., 0., 0., 0.},
+    {0., 88.56e3, 0., 0., 0., 0.},
+    {0., 0., 38.78e3, 0., 0., 0.},
+    {0., 0., 0., 16.9600e3, 0., 0.},
+    {0., 0., 0., 0., 59.1200e3, 0.},
+    {0., 0., 0., 0., 0., 141.470e3},
+}};
+const Vector6 kBeamDampingMu{1e-4, 4e-4, 2e-4, 3e-4, 2e-4, 4e-4};
+constexpr int kBeamDampingNodes = 5;
+constexpr int kBeamDampingStepsPerCycle = 256;
+constexpr int kBeamDampingSteps = 384;  // 1.5 periods (tests/xval_beam_damping.cpp:40)
+
 // mirror_static.ROLLUP_TIP_MOMENT: My = -2*pi*E*I/L rolls the beam into a full circle.
 const double kRollupTipMoment = -2.0 * kPi * 86.9e3 / 10.0;
 
@@ -286,6 +329,8 @@ struct BeamOptions {
     // ABI v1.1 velocity-only initial state (RootInput::velocity_sets_acceleration): false drops
     // the centripetal omega x (omega x r) term from the nodal initial acceleration.
     bool root_velocity_sets_acceleration{true};
+    // Stiffness-proportional damping mu (ABI v1.0 BeamInput::mu; zero unless a case sets it).
+    Vector6 damping{0., 0., 0., 0., 0., 0.};
 };
 
 std::size_t AddBeamBody(InterfaceBuilder& builder, const BeamOptions& options) {
@@ -294,7 +339,7 @@ std::size_t AddBeamBody(InterfaceBuilder& builder, const BeamOptions& options) {
         .SetQuadratureRule(QuadratureRule::GaussLegendre)
         .SetQuadratureStyle(QuadratureStyle::WholeBeam)
         .SetSectionRefinement(options.section_refinement)
-        .SetDampingProperties(Vector6{0., 0., 0., 0., 0., 0.});
+        .SetDampingProperties(options.damping);
     if (options.fixed_root) {
         beam.FixRoot();
     } else {
@@ -742,6 +787,173 @@ Dump RunRevoluteJointXval() {
     return {"xval_revolute_joint", kSteps, kTimeStep, ReadStates(beam, node_order)};
 }
 
+// ---------------------------------------------------------------------------------------------
+// v1.2 cases: spherical joint + gravity, applied joint torque, structural-matrix eigenproblem.
+// ---------------------------------------------------------------------------------------------
+// mirror_dynamic._heavy_top_trajectory: the classic heavy top (tests/heavy_top_case.hpp) through
+// the public facade -- a standalone node carrying a MassElement, a 3-row SphericalJoint to a fixed
+// ground node, gravity.  Only the initial acceleration differs between the two variants.
+Dump RunHeavyTopVariant(const char* name, const Vector6& initial_acceleration, double dt,
+                        double atol, double rtol, std::size_t max_iter, int steps) {
+    InterfaceBuilder builder;
+    SolveConfig config = DynamicSolve(dt, 0.9, atol, rtol, max_iter);
+    config.gravity = Vector3{0., 0., -9.81};
+    Configure(builder.Solution(), config);
+
+    NodeInput body_input;
+    body_input.x0 = Pose{0., 1., 0., 1., 0., 0., 0.};
+    body_input.v0 = Vector6{4.61538, 0., 0., 0., 150., -4.61538};  // v = omega x x
+    body_input.vd0 = initial_acceleration;
+    const std::size_t body = builder.AddNode(body_input);
+    builder.AddMassElement(body, kHeavyTopMass);
+    const std::size_t ground = builder.AddNode(NodeInput{});
+
+    BeamInterface beam = builder.Build();
+    // The spherical joint always derives its offset from the reference geometry, and it reads
+    // positions only, so a 6-dof Fixed ground is the same model as kynema's position-only one.
+    beam.AddConstraint(ConstraintInput::SphericalJoint(body, ground));
+    beam.AddConstraint(ConstraintInput::Fixed(ground));
+    for (int step = 0; step < steps; ++step) RequireStep(beam, name);
+    return {name, steps, dt, ReadStates(beam, {body, ground})};
+}
+
+Dump RunHeavyTop() {
+    // tests/xval_heavy_top.cpp: dt = 2e-4 s, 2 s = 10000 steps, atol 1e-7 / rtol 1e-6, max 15.
+    return RunHeavyTopVariant("xval_heavy_top",
+                              Vector6{0., 0., -0.654, -692.307, 0., 0.}, 2e-4, 1e-7, 1e-6, 15,
+                              10000);
+}
+
+Dump RunHeavyTopRegression() {
+    // tests/xval_heavy_top_regression.cpp: dt = 2e-3 s, 0.8 s = 400 steps, atol 1e-5/rtol 1e-3.
+    return RunHeavyTopVariant("xval_heavy_top_regression",
+                              Vector6{0., -21.3017325444, -30.9608307692, 661.3461692307691919, 0.,
+                                      0.},
+                              2e-3, 1e-5, 1e-3, 10, 400);
+}
+
+// mirror_dynamic.generator_torque_trajectory: massless rotor train -- fixed shaft base ->
+// RevoluteJointTorque (axis z, 100 N m) -> azimuth -> hub at (0, 0, 1) -> beam root.  rho_inf = 0,
+// 10 steps of dt = 0.01 s, no initial spin (the torque drives the train).
+Dump RunGeneratorTorque() {
+    constexpr int kSteps = 10;  // xval/golden/rotating_beam_generator_torque.tsv
+    constexpr double kTorque = 100.;
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(kTimeStep, 0.0, 1e-5, 1e-3, 5));
+
+    BeamOptions data;
+    data.element_order = 5;
+    data.section_refinement = 6;
+    data.mass = kRotatingMass;
+    data.stiffness = kCompositeStiffness;
+    data.ref_axis = StraightAxisX(10.0, kHubSize);
+    const std::size_t body = AddBeamBody(builder, data);
+    // v1.1 standalone nodes: ids 0 .. n-1, the beam nodes follow.
+    const std::size_t shaft = builder.AddNode(NodeInput{});
+    const std::size_t azimuth = builder.AddNode(NodeInput{});
+    NodeInput hub_input;
+    hub_input.x0 = Pose{0., 0., 1., 1., 0., 0., 0.};
+    const std::size_t hub = builder.AddNode(hub_input);
+
+    BeamInterface beam = builder.Build();
+    beam.AddConstraint(ConstraintInput::Fixed(shaft));
+    beam.AddConstraint(
+        ConstraintInput::RevoluteJointTorque(shaft, azimuth, Vector3{0., 0., 1.}, kTorque));
+    beam.AddConstraint(ConstraintInput::RigidJoint(azimuth, hub));
+    beam.AddConstraint(ConstraintInput::RigidJoint(hub, beam.RootNode(body)));
+    for (int step = 0; step < kSteps; ++step) RequireStep(beam, "xval_generator_torque");
+
+    std::vector<std::size_t> node_order;
+    AppendBodyNodes(beam, body, node_order);
+    node_order.push_back(shaft);
+    node_order.push_back(azimuth);
+    node_order.push_back(hub);
+    return {"xval_generator_torque", kSteps, kTimeStep, ReadStates(beam, node_order)};
+}
+
+// mirror_dynamic.beam_damping_eigenvector: the first generalized mode of (K, M) at the undeformed
+// state.  The reduced operator drops the clamped root's six dofs, exactly like the Python mirror
+// drops the first six rows/columns of System.structural_matrices().  Eigen::GeneralizedEigenSolver
+// and numpy's Cholesky-reduced eigh agree to round-off, and scaling by one chosen component
+// (1e-3 * omega on the dominant tip dof) removes the arbitrary eigenvector sign.
+struct BeamDampingMode {
+    double omega{0.};
+    double zeta{0.};
+    double dt{0.};
+    Eigen::VectorXd velocity;  // 6 * (kBeamDampingNodes - 1) reduced dofs
+};
+
+BeamDampingMode ComputeBeamDampingMode(const BeamOptions& options) {
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(1e-4, 1.0, 1e-5, 1e-3, 5));
+    AddBeamBody(builder, options);
+    BeamInterface beam = builder.Build();
+    const DenseMatrix mass = beam.GetMassMatrix();
+    const DenseMatrix stiffness = beam.GetStiffnessMatrix();
+    const Eigen::Index n = 6 * (kBeamDampingNodes - 1);
+    Eigen::MatrixXd reduced_mass = Eigen::MatrixXd::Zero(n, n);
+    Eigen::MatrixXd reduced_stiffness = Eigen::MatrixXd::Zero(n, n);
+    for (Eigen::Index row = 0; row < n; ++row) {
+        for (Eigen::Index column = 0; column < n; ++column) {
+            const Eigen::Index source_row = row + 6;
+            const Eigen::Index source_column = column + 6;
+            const std::size_t source = static_cast<std::size_t>(
+                source_row * static_cast<Eigen::Index>(mass.cols) + source_column);
+            reduced_mass(row, column) = mass.values[source];
+            reduced_stiffness(row, column) = stiffness.values[source];
+        }
+    }
+    Eigen::GeneralizedEigenSolver<Eigen::MatrixXd> solver(reduced_stiffness, reduced_mass);
+    const auto values = solver.eigenvalues();
+    const auto vectors = solver.eigenvectors();
+    std::vector<Eigen::Index> order(static_cast<std::size_t>(values.size()));
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<Eigen::Index>(i);
+    std::stable_sort(order.begin(), order.end(), [&](Eigen::Index i, Eigen::Index j) {
+        return values(i).real() < values(j).real();
+    });
+    const Eigen::Index column = order.front();
+    BeamDampingMode mode;
+    mode.omega = std::sqrt(values(column).real());
+    Eigen::VectorXd velocity = vectors.col(column).real();
+    Eigen::Index direction = 0;
+    velocity.tail(6).head(4).cwiseAbs().maxCoeff(&direction);
+    mode.zeta = kBeamDampingMu[static_cast<std::size_t>(direction)] * mode.omega / 2.0;
+    velocity *= 1e-3 * mode.omega / velocity.tail(6)(direction);
+    mode.velocity = velocity;
+    mode.dt = 2.0 * kPi /
+               (mode.omega * std::sqrt(1.0 - mode.zeta * mode.zeta) *
+                static_cast<double>(kBeamDampingStepsPerCycle));
+    return mode;
+}
+
+Dump RunBeamDamping() {
+    BeamOptions options;
+    options.element_order = kBeamDampingNodes - 1;  // 5 GLL nodes
+    options.section_refinement = 6;                 // 7-point Gauss-Legendre over the whole beam
+    options.mass = kBeamDampingMass;
+    options.stiffness = kBeamDampingStiffness;
+    options.ref_axis = StraightAxisX(10.0);
+    options.fixed_root = true;
+    options.damping = kBeamDampingMu;
+    const BeamDampingMode mode = ComputeBeamDampingMode(options);
+
+    // Second model: the eigen-derived dt (dt is fixed at Build() time, like Model creation).
+    InterfaceBuilder builder;
+    Configure(builder.Solution(), DynamicSolve(mode.dt, 1.0, 1e-5, 1e-3, 5));
+    const std::size_t body = AddBeamBody(builder, options);
+    BeamInterface beam = builder.Build();
+    const std::vector<std::size_t>& nodes = beam.NodesOfBody(body);
+    for (std::size_t i = 1; i < nodes.size(); ++i) {
+        Vector6 velocity{};
+        for (std::size_t k = 0; k < 6; ++k) {
+            velocity[k] = mode.velocity(static_cast<Eigen::Index>((i - 1) * 6 + k));
+        }
+        beam.SetNodeVelocity(nodes[i], velocity);
+    }
+    for (int step = 0; step < kBeamDampingSteps; ++step) RequireStep(beam, "xval_beam_damping");
+    return {"xval_beam_damping", kBeamDampingSteps, mode.dt, ReadStates(beam, AllNodeIds(beam))};
+}
+
 Dump RunTwoBeamJoint() {
     InterfaceBuilder builder;
     // mirror_dynamic._TWO_BEAM_PARAMS: static, dt = 1, rho_inf = 1, 1e-11 / 1e-9, 20 iterations.
@@ -895,6 +1107,10 @@ const CaseEntry kCases[] = {
     {"xval_precession", RunPrecession},
     {"xval_spring_mass", RunSpringMass},
     {"xval_revolute_joint", RunRevoluteJointXval},
+    {"xval_heavy_top", RunHeavyTop},
+    {"xval_heavy_top_regression", RunHeavyTopRegression},
+    {"xval_generator_torque", RunGeneratorTorque},
+    {"xval_beam_damping", RunBeamDamping},
     {"two_beam_joint", RunTwoBeamJoint},
     {"bearing_chain", RunBearingChain},
     {"hub_multi_blade", RunHubMultiBlade},

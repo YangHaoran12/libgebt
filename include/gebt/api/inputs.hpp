@@ -263,19 +263,32 @@ struct SolutionInput {
 // Constraints
 //------------------------------------------------------------------------------
 
-/// Which constraint to place. Values mirror gebt::ConstraintType (model/model.hpp:41-46)
-/// one-for-one, so no lookup table is needed. Existing values are never renumbered; new kinds are
-/// appended so a stored value keeps its meaning.
+/// Which constraint to place. Values 0..4 mirror gebt::ConstraintType (model/model.hpp:41-46)
+/// one-for-one; 5 and 6 are facade-level kinds that map onto a core ConstraintType plus an
+/// application detail (5 -> RigidJoint6DOFsTo3DOFs, 6 -> RevoluteJoint with a torque signal).
+/// Existing values are never renumbered; new kinds are appended so a stored value keeps its
+/// meaning (v1.1 callers that stored 0..4 are unaffected).
 enum class ConstraintKind : std::uint8_t {
-    Fixed,          ///< 6 rows: clamp one node  (ConstraintType::FixedBC)
-    Prescribed,     ///< 6 rows: drive one node  (ConstraintType::PrescribedBC)
-    RigidJoint,     ///< 6 rows: weld two nodes  (ConstraintType::RigidJoint)
-    RevoluteJoint,  ///< 5 rows: hinge two nodes (ConstraintType::RevoluteJoint)
-    RotationControl  ///< 6 rows: as RigidJoint, but the relative rotation about `axis` is driven by
-                     ///< ConstraintInput::control (ConstraintType::RotationControl). This is what
-                     ///< pins the otherwise-undetermined spin of a revolute joint, and what makes a
-                     ///< static revolute model well posed; kynema uses it for blade pitch and the
-                     ///< yaw bearing (turbine.cpp:419, :474).
+    Fixed,          ///< 0: 6 rows: clamp one node  (ConstraintType::FixedBC)
+    Prescribed,     ///< 1: 6 rows: drive one node  (ConstraintType::PrescribedBC)
+    RigidJoint,     ///< 2: 6 rows: weld two nodes  (ConstraintType::RigidJoint)
+    RevoluteJoint,  ///< 3: 5 rows: hinge two nodes (ConstraintType::RevoluteJoint)
+    RotationControl,  ///< 4: 6 rows: as RigidJoint, but the relative rotation about `axis` is
+                      ///< driven by ConstraintInput::control (ConstraintType::RotationControl).
+                      ///< This is what pins the otherwise-undetermined spin of a revolute joint,
+                      ///< and what makes a static revolute model well posed; kynema uses it for
+                      ///< blade pitch and the yaw bearing (turbine.cpp:419, :474).
+    SphericalJoint,   ///< 5: 3 rows: ball joint -- keep the two node POSITIONS together and leave
+                      ///< all three rotations free (ConstraintType::RigidJoint6DOFsTo3DOFs;
+                      ///< kynema model.hpp:605-615). X0 is always derived, see
+                      ///< ConstraintInput::derive_offset.
+    RevoluteJointTorque  ///< 6: 5 rows: a hinge like RevoluteJoint, plus an applied torque read
+                          ///< from ConstraintInput::control on every residual evaluation
+                          ///< (Model::AddRevoluteJoint's `double* torque` argument). The torque
+                          ///< acts about the hinge axis, on the TARGET node
+                          ///< (solver/assembler.cpp:146-160, kynema
+                          ///< calculate_revolute_joint_force.hpp:40-45). Update it between steps
+                          ///< with BeamInterface::SetConstraintControl.
 };
 
 /// A constraint, described by NODE INDICES.
@@ -292,7 +305,9 @@ enum class ConstraintKind : std::uint8_t {
 /// (constraints/constraints.hpp:286-289: x0 = target.x0 - base.x0), and the core now does the same
 /// (model/model.hpp:101-110). ConstraintInput::derive_offset keeps that the default at the api
 /// level too, so the facade's behaviour does not depend on which core overload gets picked. Set
-/// `derive_offset = false` only if you deliberately want a different X0.
+/// `derive_offset = false` only if you deliberately want a different X0. SphericalJoint is the one
+/// exception: the core always derives its X0 (there is no offset argument to override), so the
+/// flag is ignored for that kind.
 struct ConstraintInput {
     /// Which constraint.
     ConstraintKind kind{ConstraintKind::Fixed};
@@ -312,8 +327,13 @@ struct ConstraintInput {
     /// (constraints/constraints.hpp:286-289). false -> use `offset` verbatim.
     bool derive_offset{true};
 
-    /// RevoluteJoint only: the hinge axis, in the base node's reference frame. Need not be
-    /// normalised. Must not be degenerate (solver/constraints.cpp:112 rejects it).
+    /// RevoluteJoint / RevoluteJointTorque only: the hinge axis, in the base node's reference
+    /// frame. Need not be normalised. Like the low-level Model::AddRevoluteJoint /
+    /// Model::AddRotationControl, a zero axis is not rejected here at build time: the core
+    /// normalises it at evaluation and, for a revolute joint, falls back to the normalised
+    /// reference offset when the axis is exactly zero (solver/constraints.cpp:60-65). Only a zero
+    /// axis AND a zero offset leaves the hinge with no direction, and that throws
+    /// std::invalid_argument when the residual is first evaluated.
     Vector3 axis{1., 0., 0.};
 
     /// Prescribed only: enforced relative displacement at node_a.
@@ -322,12 +342,20 @@ struct ConstraintInput {
     /// Prescribed only: enforced relative rotation at node_a, [w, x, y, z].
     Quaternion prescribed_q{1., 0., 0., 0.};
 
-    /// RotationControl only: the commanded angle, in RADIANS, of the relative rotation about `axis`
-    /// (base -> target). This is the initial value; BeamInterface::SetConstraintControl updates it
-    /// between steps. The core reads it through a pointer on every residual evaluation, so changing
-    /// it does not require rebuilding the model. `derive_offset` has the same meaning as for the
-    /// joints (below); the axis is normalised by the constraint itself, exactly like the low-level
-    /// Model::AddRotationControl, and a zero axis is not rejected here.
+    /// RotationControl / RevoluteJointTorque only: the drive signal.
+    ///
+    ///   RotationControl     -> the commanded angle, in RADIANS, of the relative rotation about
+    ///                          `axis` (base -> target).
+    ///   RevoluteJointTorque -> the applied torque, in N m, about `axis`, written into the TARGET
+    ///                          node's rotational residual (solver/assembler.cpp:146-160).
+    ///
+    /// This is the initial value; BeamInterface::SetConstraintControl updates it between steps.
+    /// The core reads it through a pointer on every residual evaluation, so changing it does not
+    /// require rebuilding the model. `derive_offset` has the same meaning as for the joints
+    /// (below). For RotationControl the axis is normalised by the constraint itself, exactly like
+    /// the low-level Model::AddRotationControl; for RevoluteJointTorque the axis semantics are the
+    /// low-level Model::AddRevoluteJoint's (normalised at evaluation, zero axis falls back to the
+    /// normalised reference offset).
     double control{0.};
 
     // Convenience factories: they keep the constraint call sites to one readable line and keep
@@ -345,6 +373,23 @@ struct ConstraintInput {
     /// the reference geometry unless `derive_offset` is cleared afterwards, like the joints.
     static ConstraintInput RotationControl(std::size_t base, std::size_t target,
                                            const Vector3& axis, double control = 0.) noexcept;
+    /// Ball joint base -> target: 3 position rows, all three rotations free.
+    ///
+    /// The X0 offset is ALWAYS derived (Model::AddRigidJoint6DOFsTo3DOFs has no offset argument and
+    /// computes target.x0 - base.x0 itself), so `derive_offset` is ignored for this kind -- there is
+    /// no equivalent of a hand-pinned joint frame to expose.
+    static ConstraintInput SphericalJoint(std::size_t base, std::size_t target) noexcept;
+    /// Hinge base -> target about `axis`, with an applied torque that the solver reads from
+    /// `control` on every step (5 constraint rows, torque on the target node).
+    ///
+    /// Same axis semantics as the low-level Model::AddRevoluteJoint(..., double* torque): the axis
+    /// is normalised at evaluation, and a zero axis falls back to the normalised reference offset.
+    /// The X0 offset is derived from the reference geometry unless `derive_offset` is cleared, as
+    /// with the other joints. Drive the torque between steps with
+    /// BeamInterface::SetConstraintControl.
+    static ConstraintInput RevoluteJointTorque(std::size_t base, std::size_t target,
+                                               const Vector3& axis,
+                                               double torque = 0.) noexcept;
 };
 
 //------------------------------------------------------------------------------

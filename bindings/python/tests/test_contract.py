@@ -1,10 +1,11 @@
-"""Contract tests for the libgebt Python API (C ABI v1.1).
+"""Contract tests for the libgebt Python API (C ABI v1.2).
 
 Covers the C ABI contract (as far as Python can observe it): ABI version and frozen layout,
 status-code -> exception mapping, model freeze, index/buffer errors, non-convergence semantics,
-independent systems from one model, save/restore, handle lifetime, the five constraint kinds and
-the v1.1 additions (standalone nodes, mass/spring elements, RotationControl, the initial-condition
-decomposition flag).
+independent systems from one model, save/restore, handle lifetime, the constraint kinds and the
+v1.1 additions (standalone nodes, mass/spring elements, RotationControl, the initial-condition
+decomposition flag) plus the v1.2 additions (reference twist, SphericalJoint, RevoluteJointTorque,
+structural matrix export, per-node initial velocity/acceleration).
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ FROZEN_SIZES = {
     "NodeData": 264,
     "NodeLoads": 48,
     "Section": 600,
-    "BeamInput": 360,
+    "BeamInput": 384,
     "Params": 96,
     "StepResult": 80,
     "Constraint": 160,
@@ -36,9 +37,15 @@ FROZEN_SIZES = {
     "SpringElement": 48,
 }
 
-#: v1.1 field offsets that Python must observe (from include/gebt/gebt_c.h).
+#: v1.2 field offsets that Python must observe (from include/gebt/gebt_c.h).
 FROZEN_OFFSETS = {
-    "BeamInput": {"element_order": 16, "root_velocity_sets_acceleration": 352},
+    "BeamInput": {
+        "element_order": 16,
+        "root_velocity_sets_acceleration": 352,
+        "ref_twist_s": 360,
+        "ref_twist": 368,
+        "n_twist": 376,
+    },
     "Constraint": {"kind": 16, "control": 152},
     "NodeInput": {"x0": 0, "u0": 56, "v0": 112, "vd0": 160, "s": 208},
     "MassElement": {"h": 0, "node": 16, "M_star": 24},
@@ -62,12 +69,13 @@ NODE_FIELD_OFFSETS = {
 
 
 def test_abi_version():
-    assert gebt.ABI_VERSION == gebt.GEBT_ABI_VERSION == 0x00010001
-    assert gebt.abi_version() == 0x00010001
+    assert gebt.ABI_VERSION == gebt.GEBT_ABI_VERSION == 0x00010002
+    assert gebt.abi_version() == 0x00010002
+    assert gebt.__version__ == "1.2"
 
 
 def test_frozen_layout():
-    """ctypes structs and NODE_DTYPE must match the frozen ABI v1.1 layout in gebt_c.h."""
+    """ctypes structs and NODE_DTYPE must match the frozen ABI v1.2 layout in gebt_c.h."""
     for name, expected in FROZEN_SIZES.items():
         assert ctypes.sizeof(getattr(_capi, name)) == expected, name
     assert ctypes.sizeof(_capi.NodeData) == 264
@@ -80,10 +88,13 @@ def test_frozen_layout():
         ctype = getattr(_capi, name)
         for field, offset in offsets.items():
             assert getattr(ctype, field).offset == offset, f"{name}.{field}"
-    # v1.1 constraint kinds: the descriptor's kind field must agree with the mapping.
+    # v1.2 constraint kinds: the descriptor's kind field must agree with the mapping.
     assert gebt.CONSTRAINT_KINDS["rotation_control"] == 4
-    assert gebt.CONSTRAINT_KIND_NAMES[4] == "rotation_control"
-    assert set(gebt.CONSTRAINT_KINDS.values()) == {0, 1, 2, 3, 4}
+    assert gebt.CONSTRAINT_KINDS["spherical_joint"] == 5
+    assert gebt.CONSTRAINT_KINDS["revolute_joint_torque"] == 6
+    for name, kind in gebt.CONSTRAINT_KINDS.items():
+        assert gebt.CONSTRAINT_KIND_NAMES[kind] == name
+    assert set(gebt.CONSTRAINT_KINDS.values()) == {0, 1, 2, 3, 4, 5, 6}
 
 
 def test_model_rejects_zero_time_step():
@@ -768,3 +779,341 @@ def test_root_velocity_sets_acceleration_flag(make_model, add_standard_beam):
     # The two modes must actually differ at the tip: |w x (w x r)| = omega^2 * length.
     tip_difference = centripetal[-1]["acceleration"][0] - velocity_only[-1]["acceleration"][0]
     np.testing.assert_allclose(tip_difference, -omega * omega * length, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------------------------
+# ABI v1.2: reference twist, spherical joint, revolute torque, structural matrices, node initial
+# velocity/acceleration
+# ---------------------------------------------------------------------------------------------
+def _static_tip_displacement(make_model, add_standard_beam, twist):
+    """Static tip displacement of the standard beam under ``Fy = 20`` for one twist distribution."""
+    model = make_model(dynamic=False, static_load_retries=20)
+    try:
+        add_standard_beam(model, length=10.0, element_order=5, twist=twist)
+        model.finalize()
+        simulation = model.system()
+        try:
+            simulation.set_node_load(model.tip_node(0), [0.0, 20.0, 0.0, 0.0, 0.0, 0.0])
+            for _ in range(3):
+                assert simulation.step().converged
+            return simulation.node_states()[-1]["displacement"].copy()
+        finally:
+            simulation.close()
+    finally:
+        model.close()
+
+
+def test_reference_twist_changes_the_response(make_model, add_standard_beam):
+    """v1.2 reference twist: 90 deg rotates the SECTION matrices, changing the bending response."""
+    quarter_turn = 0.5 * np.pi
+    twisted = _static_tip_displacement(
+        make_model, add_standard_beam, [(0.0, quarter_turn), (1.0, quarter_turn)]
+    )
+    plain = _static_tip_displacement(make_model, add_standard_beam, None)
+    assert np.isfinite(twisted).all() and np.isfinite(plain).all()
+    # A quarter turn swaps the two bending stiffnesses: the loaded tip deflection differs a lot
+    # (the C++ capi_v12 acceptance bound is 1e-3; measured ~0.12 here).
+    assert abs(twisted[1] - plain[1]) > 1e-3
+
+    # A zero-angle distribution and an empty one are no-ops (bit for bit, as in C).
+    zero_angle = _static_tip_displacement(
+        make_model, add_standard_beam, [(0.0, 0.0), (1.0, 0.0)]
+    )
+    empty = _static_tip_displacement(make_model, add_standard_beam, [])
+    np.testing.assert_array_equal(zero_angle, plain)
+    np.testing.assert_array_equal(empty, plain)
+
+
+def test_invalid_twist_stations_raise_at_finalize(make_model, add_standard_beam):
+    """Twist station values are the facade's job, so bad stations surface at finalize as -1."""
+    invalid = (
+        [(0.0, 0.0), (1.5, 0.0)],     # outside [0, 1]
+        [(-0.1, 0.0), (1.0, 0.0)],    # outside [0, 1]
+        [(0.5, 0.1), (0.5, 0.2)],     # not strictly ascending
+    )
+    for twist in invalid:
+        model = make_model()
+        try:
+            add_standard_beam(model, twist=twist)
+            with pytest.raises(gebt.GebtInvalidArgumentError) as info:
+                model.finalize()
+            assert isinstance(info.value, ValueError)
+            assert "twist" in str(info.value).lower()
+            assert model.finalized is False  # a failed finalize does not freeze the model
+        finally:
+            model.close()
+
+    # A malformed (s, angle) item is rejected by the Python wrapper before the C call.
+    model = make_model()
+    try:
+        with pytest.raises(ValueError):
+            add_standard_beam(model, twist=[(0.0,)])
+    finally:
+        model.close()
+
+
+def _joint_model(make_model, add_standard_beam):
+    """Standalone base node (id 0) + free-root two-node beam (ids 1, 2).
+
+    The same construction the C++ ``capi_v12``/``api_v12`` acceptance tests use.
+    """
+    model = make_model(
+        dt=1e-2, rho_inf=0.9, max_iter=15, atol=1e-10, rtol=1e-8, static_load_retries=1
+    )
+    base = model.add_node()
+    body = add_standard_beam(
+        model,
+        element_order=1,
+        quadrature="gauss-lobatto",
+        style="segmented",
+        section_refinement=0,
+        root="free",
+    )
+    return model, base, model.root_node(body), model.tip_node(body)
+
+
+def test_spherical_joint(make_model, add_standard_beam):
+    """kind 5: 3 position rows, all rotations free; the beam swings about the ball joint."""
+    model, base, root, tip = _joint_model(make_model, add_standard_beam)
+    try:
+        assert (base, root, tip) == (0, 1, 2)
+        descriptor = gebt.SphericalJoint(base, root).to_c()
+        assert descriptor.kind == gebt.CONSTRAINT_KINDS["spherical_joint"] == 5
+        assert (descriptor.node_a, descriptor.node_b) == (base, root)
+        # Kind 5 ignores axis/offset/prescribed_*/derive_offset: the wrapper leaves them zero.
+        assert descriptor.derive_offset == 0
+        assert not any(descriptor.offset.v)
+        assert not any(descriptor.axis.v)
+        assert not any(descriptor.prescribed_u.v)
+        assert not any(descriptor.prescribed_q)
+        assert descriptor.control == 0.0
+
+        model.add_constraint(gebt.Fixed(base))
+        assert model.add_constraint(gebt.SphericalJoint(base, root)) == 1
+        model.finalize()
+        with model.system() as sim:
+            assert sim.num_nodes == 3
+            assert sim.num_constraint_rows == 9  # Fixed (6 rows) + SphericalJoint (3 rows)
+            sim.set_node_load(tip, [0.0, 0.0, 25.0, 0.0, 0.0, 0.0])
+            for _ in range(5):
+                assert sim.step().converged
+            assert np.linalg.norm(sim.node_states()[tip]["displacement"][:3]) > 1e-6
+    finally:
+        model.close()
+
+    # The same model WITHOUT the joint has exactly 3 constraint rows fewer.
+    model, base, _root, _tip = _joint_model(make_model, add_standard_beam)
+    try:
+        model.add_constraint(gebt.Fixed(base))
+        model.finalize()
+        with model.system() as sim:
+            assert sim.num_constraint_rows == 6
+    finally:
+        model.close()
+
+
+def _torque_model(make_model, add_standard_beam, initial_torque=0.0):
+    """Base node + free-root beam, clamped base and a kind-6 hinge about +z, tip load Fy = 5."""
+    model, base, root, tip = _joint_model(make_model, add_standard_beam)
+    model.add_constraint(gebt.Fixed(base))
+    joint = model.add_constraint(
+        gebt.RevoluteJointTorque(base, root, axis=(0.0, 0.0, 1.0), torque=initial_torque)
+    )
+    model.finalize()
+    simulation = model.system()
+    simulation.set_node_load(tip, [0.0, 5.0, 0.0, 0.0, 0.0, 0.0])
+    return model, simulation, joint, root, tip
+
+
+def test_revolute_joint_torque(make_model, add_standard_beam):
+    """kind 6: 5 hinge rows + a torque read from ``control``; the setter drives the hinge."""
+    model, sim, joint, root, _tip = _torque_model(make_model, add_standard_beam)
+    try:
+        descriptor = gebt.RevoluteJointTorque(0, 1, axis=(1.0, 0.0, 0.0), torque=2.5).to_c()
+        assert descriptor.kind == gebt.CONSTRAINT_KINDS["revolute_joint_torque"] == 6
+        assert (descriptor.node_a, descriptor.node_b) == (0, 1)
+        assert [descriptor.axis.v[i] for i in range(3)] == [1.0, 0.0, 0.0]
+        assert descriptor.control == 2.5  # the initial torque lives in the control slot
+        assert sim.num_constraint_rows == 11  # Fixed (6) + RevoluteJointTorque (5)
+        for step in range(1, 6):
+            sim.set_constraint_control(joint, 40.0 * step)
+            assert sim.step().converged
+        hinge = sim.node_states()[root]["displacement"]
+        assert abs(hinge[4]) < 1e-8  # qx is locked by the z-axis hinge
+        assert abs(hinge[5]) < 1e-8  # qy is locked
+        assert abs(hinge[6]) > 1e-6  # qz is driven by the torque
+    finally:
+        sim.close()
+        model.close()
+
+    # The run-time setter changes the state: the same model at two torques diverges after one step.
+    qz = {}
+    for torque in (0.0, 200.0):
+        model, sim, joint, root, _tip = _torque_model(make_model, add_standard_beam)
+        try:
+            sim.set_constraint_control(joint, torque)
+            assert sim.step().converged
+            qz[torque] = float(sim.node_states()[root]["displacement"][6])
+        finally:
+            sim.close()
+            model.close()
+    assert abs(qz[0.0] - qz[200.0]) > 1e-6
+
+    # The descriptor's initial torque is honoured without any setter call.
+    initial = {}
+    for torque in (0.0, 25.0):
+        model, sim, _joint, root, _tip = _torque_model(
+            make_model, add_standard_beam, initial_torque=torque
+        )
+        try:
+            assert sim.step().converged
+            initial[torque] = float(sim.node_states()[root]["displacement"][6])
+        finally:
+            sim.close()
+            model.close()
+    assert abs(initial[0.0] - initial[25.0]) > 1e-6
+
+    # A plain RevoluteJoint (kind 3) has no control slot: the C layer reports -2, which maps to
+    # GebtRangeError (an IndexError).
+    model, base, root, _tip = _joint_model(make_model, add_standard_beam)
+    try:
+        model.add_constraint(gebt.Fixed(base))
+        plain = model.add_constraint(gebt.RevoluteJoint(base, root, axis=(0.0, 0.0, 1.0)))
+        model.finalize()
+        with model.system() as sim:
+            with pytest.raises(gebt.GebtRangeError) as info:
+                sim.set_constraint_control(plain, 1.0)
+            assert isinstance(info.value, IndexError)
+            with pytest.raises(gebt.GebtRangeError):
+                sim.set_constraint_control(99, 1.0)
+            with pytest.raises(gebt.GebtRangeError):
+                sim.set_constraint_control(-1, 1.0)
+    finally:
+        model.close()
+
+
+def test_structural_matrices(beam_model):
+    """v1.2 export: dense ``n x n`` (M, K, C), ``n = num_system_dofs = 6 * num_nodes``."""
+    with ExitStack() as stack:
+        model = stack.enter_context(beam_model())
+        model.finalize()
+        sim = stack.enter_context(model.system())
+        dimension = sim.num_system_dofs
+        assert dimension == 6 * sim.num_nodes == 30
+        assert sim.num_constraint_rows == 6  # the constraint block is NOT part of the export
+
+        mass, stiffness, damping = sim.structural_matrices()
+        for matrix in (mass, stiffness, damping):
+            assert isinstance(matrix, np.ndarray)
+            assert matrix.shape == (dimension, dimension)
+            assert matrix.dtype == np.float64
+            assert matrix.flags.c_contiguous
+            assert np.isfinite(matrix).all()
+        # Reference-state structural properties: M is symmetric positive definite, K is symmetric
+        # and C vanishes because the standard beam has mu == 0.
+        np.testing.assert_allclose(mass, mass.T, rtol=1e-12, atol=1e-14)
+        assert np.linalg.eigvalsh(mass).min() > 0.0
+        np.testing.assert_allclose(stiffness, stiffness.T, rtol=1e-9, atol=1e-6)
+        assert not damping.any()
+        # Deterministic: a second call returns the same values.
+        again = sim.structural_matrices()
+        for first, second in zip((mass, stiffness, damping), again):
+            assert first.tobytes() == second.tobytes()
+
+        # The C ABI's two-stage capacity rule, as the Python wrapper relies on it.
+        handle = sim._h
+        needed = ctypes.c_size_t(0)
+        status = _capi._lib().gebt_system_copy_structural_matrices(
+            handle, None, None, None, 0, ctypes.byref(needed)
+        )
+        assert status == _capi.GEBT_OK
+        assert needed.value == dimension
+        double_p = ctypes.POINTER(ctypes.c_double)
+        short = np.full(dimension * dimension - 1, -12345.0, dtype=np.float64)
+        status = _capi._lib().gebt_system_copy_structural_matrices(
+            handle,
+            short.ctypes.data_as(double_p),
+            short.ctypes.data_as(double_p),
+            short.ctypes.data_as(double_p),
+            short.size,
+            ctypes.byref(needed),
+        )
+        assert status == _capi.GEBT_SIZE_MISMATCH
+        assert needed.value == dimension  # *n holds the dimension, so each buffer needs n*n
+        assert (short == -12345.0).all()  # nothing is written on the short-buffer path
+        status = _capi._lib().gebt_system_copy_structural_matrices(
+            handle,
+            short.ctypes.data_as(double_p),
+            None,
+            None,
+            dimension * dimension,
+            ctypes.byref(needed),
+        )
+        assert status == _capi.GEBT_INVALID_ARGUMENT  # all three buffers or none
+
+        # K is the tangent at the CURRENT state, so it changes after stepping under a load.
+        sim.set_tip_load([0.0, 0.0, 10.0, 0.0, 0.0, 0.0])
+        for _ in range(3):
+            assert sim.step().converged
+        _, stiffness_after, _ = sim.structural_matrices()
+        assert stiffness_after.shape == (dimension, dimension)
+        assert not np.array_equal(stiffness, stiffness_after)
+
+        # Simulation forwards both the dimension and the export; a fresh system has the reference
+        # state, so its matrices are the pre-step ones bit for bit.
+        simulation = stack.enter_context(gebt.Simulation(model))
+        assert simulation.num_system_dofs == dimension
+        forwarded = simulation.structural_matrices()
+        for first, second in zip((mass, stiffness, damping), forwarded):
+            assert first.tobytes() == second.tobytes()
+
+
+def test_node_initial_velocity_and_acceleration(beam_model):
+    """v1.2 per-node initial conditions write the STATE; read back exactly and save/restore."""
+    with ExitStack() as stack:
+        model = stack.enter_context(beam_model())
+        model.finalize()
+        sim = stack.enter_context(model.system())
+        count = sim.num_nodes
+        velocity = [0.1, -0.2, 0.3, 0.01, 0.02, 0.03]
+        acceleration = [-0.4, 0.5, -0.6, -0.01, -0.02, -0.03]
+        sim.set_node_velocity(2, velocity)
+        sim.set_node_acceleration(2, acceleration)
+        states = sim.node_states()
+        np.testing.assert_array_equal(states[2]["velocity"], velocity)
+        np.testing.assert_array_equal(states[2]["acceleration"], acceleration)
+        assert not states[0]["velocity"].any()  # the other nodes are untouched
+
+        # Index contract: out-of-range node -> -2 (GebtRangeError / IndexError).
+        with pytest.raises(gebt.GebtRangeError) as info:
+            sim.set_node_velocity(count, np.zeros(6))
+        assert isinstance(info.value, IndexError)
+        with pytest.raises(IndexError):
+            sim.set_node_acceleration(count, np.zeros(6))
+        with pytest.raises(IndexError):
+            sim.set_node_velocity(-1, np.zeros(6))
+        with pytest.raises(ValueError):
+            sim.set_node_velocity(0, np.zeros(5))
+        with pytest.raises(ValueError):
+            sim.set_node_acceleration(0, np.zeros(7))
+
+        # The values live in the state: save/restore covers them.
+        sim.save()
+        sim.set_node_velocity(2, np.zeros(6))
+        sim.set_node_acceleration(2, np.zeros(6))
+        sim.restore()
+        states = sim.node_states()
+        np.testing.assert_array_equal(states[2]["velocity"], velocity)
+        np.testing.assert_array_equal(states[2]["acceleration"], acceleration)
+
+        # A custom initial condition still yields a converging step.
+        sim.set_tip_load([0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        assert sim.step().converged
+
+        # Simulation forwards both setters.
+        simulation = stack.enter_context(gebt.Simulation(model))
+        simulation.set_node_velocity(1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        simulation.set_node_acceleration(1, [6.0, 5.0, 4.0, 3.0, 2.0, 1.0])
+        forwarded = simulation.node_states()
+        np.testing.assert_array_equal(forwarded[1]["velocity"], [1, 2, 3, 4, 5, 6])
+        np.testing.assert_array_equal(forwarded[1]["acceleration"], [6, 5, 4, 3, 2, 1])

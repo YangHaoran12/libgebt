@@ -35,6 +35,8 @@ __all__ = [
     "RigidJoint",
     "RevoluteJoint",
     "RotationControl",
+    "SphericalJoint",
+    "RevoluteJointTorque",
 ]
 
 _DOUBLE = ctypes.c_double
@@ -258,6 +260,71 @@ class RotationControl(_ConstraintBase):
         for i in range(3):
             descriptor.axis.v[i] = float(self.axis[i])
         descriptor.control = self.control
+        return descriptor
+
+
+@dataclass
+class SphericalJoint(_ConstraintBase):
+    """Ball joint (3 rows): keep the two node **positions** together, leave all rotations free.
+
+    ``node_a`` is the base and ``node_b`` the target.  The C ABI's core overload has no offset
+    argument, so ``axis``, ``offset``, the ``prescribed_*`` fields and ``derive_offset`` are
+    ignored: the central difference X0 = x0_target - x0_base is always derived from the reference
+    geometry.  Compare :class:`RigidJoint`, which welds the orientations too (6 rows).
+    """
+
+    node_a: int
+    node_b: int
+
+    _KIND = 5
+
+    def __post_init__(self) -> None:
+        self.node_a = _index(self.node_a, "node_a")
+        self.node_b = _index(self.node_b, "node_b")
+
+    def to_c(self) -> _capi.Constraint:
+        # kind 5 ignores every optional field; only the base/target nodes are read.
+        descriptor = _capi.Constraint()
+        descriptor.h.struct_size = ctypes.sizeof(_capi.Constraint)
+        descriptor.h.abi_version = _capi.GEBT_ABI_VERSION
+        descriptor.kind = self._KIND
+        descriptor.node_a = self.node_a
+        descriptor.node_b = self.node_b
+        return descriptor
+
+
+@dataclass
+class RevoluteJointTorque(_ConstraintBase):
+    """Hinge like :class:`RevoluteJoint` (5 rows) plus an applied torque about ``axis``.
+
+    ``torque`` (N m) is the **initial** value stored in the descriptor's ``control`` slot; the
+    torque is read from that slot on every residual evaluation and written into the target node's
+    rotational residual.  It is an EXTERNAL input, not part of the saved solver state: drive it
+    between steps with :meth:`System.set_constraint_control` (``save``/``restore`` does not roll it
+    back).  ``axis`` is expressed in the base node's reference frame and need not be normalised;
+    ``derive_offset``/``offset`` mean the same as for :class:`RevoluteJoint`.
+    """
+
+    node_a: int
+    node_b: int
+    axis: tuple = (0.0, 0.0, 1.0)
+    torque: float = 0.0
+    derive_offset: bool = True
+    offset: tuple = (0.0, 0.0, 0.0)
+
+    _KIND = 6
+
+    def __post_init__(self) -> None:
+        self.node_a = _index(self.node_a, "node_a")
+        self.node_b = _index(self.node_b, "node_b")
+        self.axis = _floats(self.axis, 3, "axis")
+        self.torque = float(self.torque)
+
+    def to_c(self) -> _capi.Constraint:
+        descriptor = self._header_and_nodes(self.node_a, self.node_b)
+        for i in range(3):
+            descriptor.axis.v[i] = float(self.axis[i])
+        descriptor.control = self.torque
         return descriptor
 
 
@@ -577,6 +644,7 @@ class Model:
         root_velocity=None,
         root_acceleration=None,
         root_velocity_sets_acceleration: bool = True,
+        twist=None,
     ) -> int:
         """Append one beam body and return its body index (0-based, in add order).
 
@@ -619,6 +687,19 @@ class Model:
 
             ``True`` is the default so existing code keeps its old numerics; pass ``False``
             explicitly for the velocity-only initial state.
+        twist : sequence of ``(s, angle)`` pairs, optional
+            ABI v1.2 reference twist distribution about the material 1-axis (the beam tangent):
+            ``s`` is a parametric station in ``[0, 1]`` and ``angle`` the twist in radians at that
+            station.  Piecewise linear between stations; ``None`` (the default) or an empty
+            sequence means zero twist everywhere, which leaves the numerics unchanged.
+
+            The twist rotates the SECTION matrices (``M_star``, ``C_star``) by ``R C R^T`` at every
+            refined section actually used for integration; it is never written into a node's
+            reference orientation, and the caller must NOT pre-rotate the section matrices.  The
+            stations must lie in ``[0, 1]`` and be strictly ascending; like the reference-axis
+            keypoints, that is validated by the library at :meth:`finalize` (a station outside the
+            range raises :class:`gebt.GebtInvalidArgumentError`, a ``ValueError``).  The usual
+            complete distribution is ``[(0.0, angle), (1.0, angle)]``.
 
         Returns
         -------
@@ -689,6 +770,22 @@ class Model:
             else np.zeros(6)
         )
 
+        # v1.2 reference twist: two C-contiguous float64 arrays kept alive until the C call returns
+        # (gebt_model_add_beam copies them).  An empty/None distribution stays a pure zero twist.
+        twist_s = np.empty(0, dtype=np.float64)
+        twist_angles = np.empty(0, dtype=np.float64)
+        if twist:
+            stations = []
+            for index, item in enumerate(twist):
+                if len(item) != 2:
+                    raise ValueError(
+                        f"twist[{index}] must be (s, angle), got {len(item)} elements"
+                    )
+                s, angle = item
+                stations.append((float(s), float(angle)))
+            twist_s = np.array([station[0] for station in stations], dtype=np.float64)
+            twist_angles = np.array([station[1] for station in stations], dtype=np.float64)
+
         beam = _capi.BeamInput()
         beam.h.struct_size = ctypes.sizeof(_capi.BeamInput)
         beam.h.abi_version = _capi.GEBT_ABI_VERSION
@@ -715,6 +812,11 @@ class Model:
         # v1.1 explicit flag: the C record has no in-struct initialiser, so 0 (a zero-initialised
         # record) would select velocity-only.  Write it explicitly in both modes.
         beam.root_velocity_sets_acceleration = 1 if root_velocity_sets_acceleration else 0
+        # v1.2 twist arrays: n_twist == 0 leaves both pointers NULL (the wrapper's default).
+        beam.n_twist = int(twist_s.size)
+        if twist_s.size:
+            beam.ref_twist_s = twist_s.ctypes.data_as(_DOUBLE_P)
+            beam.ref_twist = twist_angles.ctypes.data_as(_DOUBLE_P)
 
         body = ctypes.c_size_t(0)
         status = _capi._lib().gebt_model_add_beam(handle, ctypes.byref(beam), ctypes.byref(body))
@@ -842,7 +944,7 @@ class Model:
 
     def add_constraint(self, constraint) -> int:
         """Append one constraint descriptor (``Fixed``/``Prescribed``/``RigidJoint``/
-        ``RevoluteJoint``/``RotationControl``).
+        ``RevoluteJoint``/``RotationControl``/``SphericalJoint``/``RevoluteJointTorque``).
 
         Returns the model-level constraint id (0-based, in add order).  Node ids are checked
         against the full model numbering by :meth:`finalize`, not here.
@@ -850,7 +952,8 @@ class Model:
         if not isinstance(constraint, _ConstraintBase):
             raise TypeError(
                 "constraint must be gebt.Fixed, gebt.Prescribed, gebt.RigidJoint, "
-                f"gebt.RevoluteJoint or gebt.RotationControl, got {type(constraint).__name__}"
+                "gebt.RevoluteJoint, gebt.RotationControl, gebt.SphericalJoint or "
+                f"gebt.RevoluteJointTorque, got {type(constraint).__name__}"
             )
         handle = self._require_handle()
         descriptor = constraint.to_c()
@@ -967,6 +1070,16 @@ class System:
     def num_constraint_rows(self) -> int:
         """Number of constraint rows (= size of the multiplier vector)."""
         return int(_capi._lib().gebt_system_num_constraint_rows(self._require_handle()))
+
+    @property
+    def num_system_dofs(self) -> int:
+        """Dimension of the structural system: ``6 * num_nodes`` (ABI v1.2).
+
+        This is the side length of each matrix returned by :meth:`structural_matrices`.  It is
+        **not** the solver's full system size: the constraint rows
+        (:attr:`num_constraint_rows`) are assembled in a separate block and are not part of it.
+        """
+        return int(_capi._lib().gebt_system_matrix_dimension(self._require_handle()))
 
     @property
     def time(self) -> float:
@@ -1097,6 +1210,49 @@ class System:
             raise _capi.GebtStateError("System has no nodes")
         self.set_node_load(count - 1, loads)
 
+    # -- node initial conditions (ABI v1.2) -------------------------------------------------
+    def set_node_velocity(self, node: int, velocity) -> None:
+        """Overwrite one node's **current** velocity (ABI v1.2).
+
+        This writes the solver STATE, not the model: it is meant to be called after the system is
+        created and before the first step, to set an initial condition the rigid-body root field
+        cannot express (a modal or otherwise non-rigid velocity field).  It edits the state, so
+        :meth:`save`/:meth:`restore` covers it and calling it after a step changes the state the
+        next step starts from.
+
+        Parameters
+        ----------
+        node : int
+            Node id (``0 .. num_nodes - 1``); an out-of-range id raises
+            :class:`gebt.GebtRangeError` (an ``IndexError``).
+        velocity : sequence of 6 floats
+            ``[vx, vy, vz, wx, wy, wz]`` in the **global** frame.
+        """
+        handle = self._require_handle()
+        index = _index(node, "node")
+        record = _floats(velocity, 6, "velocity")
+        status = _capi._lib().gebt_system_set_node_velocity(
+            handle, index, record.ctypes.data_as(_DOUBLE_P)
+        )
+        _capi.check_status(status, "gebt_system_set_node_velocity", handle=handle, system=True)
+
+    def set_node_acceleration(self, node: int, acceleration) -> None:
+        """Overwrite one node's **current** acceleration (ABI v1.2).
+
+        Same contract as :meth:`set_node_velocity`: it writes the solver state (used for a custom
+        initial condition before the first step, covered by :meth:`save`/:meth:`restore`), and an
+        out-of-range node raises :class:`gebt.GebtRangeError` (an ``IndexError``).
+        """
+        handle = self._require_handle()
+        index = _index(node, "node")
+        record = _floats(acceleration, 6, "acceleration")
+        status = _capi._lib().gebt_system_set_node_acceleration(
+            handle, index, record.ctypes.data_as(_DOUBLE_P)
+        )
+        _capi.check_status(
+            status, "gebt_system_set_node_acceleration", handle=handle, system=True
+        )
+
     # -- prescribed motion ------------------------------------------------------------------
     def set_prescribed(self, constraint_id: int, u=None, q=None) -> None:
         """Drive one ``gebt.Prescribed`` constraint to a new enforced pose.
@@ -1162,36 +1318,38 @@ class System:
             )
         return pose.copy()
 
-    # -- rotation control -------------------------------------------------------------------
+    # -- constraint drive signal ------------------------------------------------------------
     def set_constraint_control(self, constraint_id: int, value: float) -> None:
-        """Command the relative rotation angle of one ``gebt.RotationControl`` constraint.
+        """Drive one ``gebt.RotationControl`` (kind 4) or ``gebt.RevoluteJointTorque`` (kind 6).
 
-        ``constraint_id`` is the **model-level** id returned by
-        ``Model.add_constraint(gebt.RotationControl(...))`` (constraints are numbered in add
-        order).  The value is the commanded relative rotation about the constraint's ``axis`` in
-        **radians** and is an EXTERNAL input to the solver, not part of its state: it is read on
-        the next step and ``save``/``restore`` does **not** roll it back (the last value written
-        stays in force).  The descriptor's ``control`` field only supplies the initial value.
+        ``constraint_id`` is the **model-level** id returned by ``Model.add_constraint(...)``
+        (constraints are numbered in add order).  The value is an EXTERNAL input to the solver,
+        not part of its state: it is read on the next step and ``save``/``restore`` does **not**
+        roll it back (the last value written stays in force).  The descriptor's ``control`` field
+        only supplies the initial value.
 
         Parameters
         ----------
         constraint_id : int
-            Model constraint id of a ``RotationControl`` constraint.  An id that does not exist,
-            or one naming another kind, raises :class:`gebt.GebtRangeError` (an
-            ``IndexError``/``ValueError``), as the C layer reports ``GEBT_OUT_OF_RANGE``.
+            Model constraint id of a ``RotationControl`` or ``RevoluteJointTorque`` constraint.
+            An id that does not exist, or one naming another kind (a plain ``RevoluteJoint``
+            included), raises :class:`gebt.GebtRangeError` (an ``IndexError``/``ValueError``), as
+            the C layer reports ``GEBT_OUT_OF_RANGE``.
         value : float
-            Commanded relative rotation about the constraint's ``axis``, radians.
+            ``RotationControl``: the commanded relative rotation about the constraint's ``axis``,
+            radians.  ``RevoluteJointTorque``: the applied torque about the constraint's ``axis``,
+            N m.  Both are read on every residual evaluation of the next step.
         """
         handle = self._require_handle()
         identifier = _index(constraint_id, "constraint")
-        angle = float(value)
+        control = float(value)
         kind = self._constraint_kinds.get(identifier)
-        if kind is not None and kind != "RotationControl":
+        if kind is not None and kind not in ("RotationControl", "RevoluteJointTorque"):
             raise _capi.GebtRangeError(
-                f"constraint {identifier} is a {kind} constraint; only a RotationControl "
-                "constraint takes a control angle"
+                f"constraint {identifier} is a {kind} constraint; only a RotationControl or a "
+                "RevoluteJointTorque constraint takes a control value"
             )
-        status = _capi._lib().gebt_system_set_constraint_control(handle, identifier, angle)
+        status = _capi._lib().gebt_system_set_constraint_control(handle, identifier, control)
         _capi.check_status(
             status, "gebt_system_set_constraint_control", handle=handle, system=True
         )
@@ -1262,6 +1420,60 @@ class System:
                 status, "gebt_system_get_constraint_loads", handle=handle, system=True
             )
         return loads
+
+    # -- structural matrices (ABI v1.2) -----------------------------------------------------
+    def structural_matrices(self):
+        """Export the structural mass, stiffness and damping matrices as ``(M, K, C)``.
+
+        Each matrix is a dense ``(num_system_dofs, num_system_dofs)`` float64 ``numpy.ndarray``,
+        **row major** (``matrix[row, col]``), where ``n = num_system_dofs = 6 * num_nodes``.  They
+        are the structural operator at the **current** state (beam elements plus point masses and
+        springs), exactly like the C++ facade's ``GetMassMatrix``/``GetStiffnessMatrix``/
+        ``GetDampingMatrix``:
+
+        * constraint blocks are NOT included: the solver's core matrices are
+          ``(n + num_constraint_rows)`` square and only the top-left ``n x n`` block is exported;
+        * the rows/columns of constrained nodes keep their original values (no elimination) -- a
+          caller that wants the reduced operator applies its own boundary conditions;
+        * the stiffness is the tangent at the current state (geometric/initial-stress terms
+          included).  Call it before stepping for the reference-configuration tangent;
+        * the damping matrix is ``diag(mu) * C``-like stiffness-proportional damping, zero when
+          every ``mu`` is zero.
+
+        The C ABI is two-stage (query the dimension, then fill); this method does both, allocating
+        the three ``n x n`` buffers.  The dimension can also be read from
+        :attr:`num_system_dofs` (``gebt_system_matrix_dimension``), which is useful to allocate
+        buffers once and reuse them across calls.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            ``(mass, stiffness, damping)``, each ``(n, n)`` C-contiguous float64.
+        """
+        handle = self._require_handle()
+        needed = ctypes.c_size_t(0)
+        status = _capi._lib().gebt_system_copy_structural_matrices(
+            handle, None, None, None, 0, ctypes.byref(needed)
+        )
+        _capi.check_status(
+            status, "gebt_system_copy_structural_matrices", handle=handle, system=True
+        )
+        dimension = int(needed.value)
+        matrices = [np.empty((dimension, dimension), dtype=np.float64) for _ in range(3)]
+        if dimension:
+            mass, stiffness, damping = matrices
+            status = _capi._lib().gebt_system_copy_structural_matrices(
+                handle,
+                mass.ctypes.data_as(_DOUBLE_P),
+                stiffness.ctypes.data_as(_DOUBLE_P),
+                damping.ctypes.data_as(_DOUBLE_P),
+                dimension * dimension,
+                ctypes.byref(needed),
+            )
+            _capi.check_status(
+                status, "gebt_system_copy_structural_matrices", handle=handle, system=True
+            )
+        return tuple(matrices)
 
     # -- save / restore ---------------------------------------------------------------------
     def save(self) -> None:
@@ -1375,6 +1587,12 @@ class Simulation:
     def set_tip_load(self, loads) -> None:
         self.system.set_tip_load(loads)
 
+    def set_node_velocity(self, node: int, velocity) -> None:
+        self.system.set_node_velocity(node, velocity)
+
+    def set_node_acceleration(self, node: int, acceleration) -> None:
+        self.system.set_node_acceleration(node, acceleration)
+
     def set_prescribed(self, constraint_id: int, u=None, q=None) -> None:
         self.system.set_prescribed(constraint_id, u=u, q=q)
 
@@ -1393,6 +1611,10 @@ class Simulation:
     def constraint_loads(self) -> np.ndarray:
         return self.system.constraint_loads()
 
+    def structural_matrices(self):
+        """Export ``(M, K, C)``; see :meth:`System.structural_matrices`."""
+        return self.system.structural_matrices()
+
     def save(self) -> None:
         self.system.save()
 
@@ -1406,6 +1628,10 @@ class Simulation:
     @property
     def num_constraint_rows(self) -> int:
         return self.system.num_constraint_rows
+
+    @property
+    def num_system_dofs(self) -> int:
+        return self.system.num_system_dofs
 
     @property
     def time(self) -> float:

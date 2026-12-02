@@ -5,7 +5,7 @@ C++ public facade (`gebt::api` via `tests/state_dump.cpp`) vs the Python public 
 `bindings/python/tests/test_parity.py`; do not edit by hand.
 
 - dump executable: `build/gebt_state_dump`
-- cases compared: **18** ok, **0** skipped, **0** failed
+- cases compared: **22** ok, **0** skipped, **0** failed
 - case registry: `mirror_static.CASES` + `mirror_dynamic.CASES` minus `mirror_dynamic.SKIPPED`
 - criterion: `steps`, `dt` and the node count must match; every state component
   `[ux, uy, uz, qw, qx, qy, qz]` satisfies `|python - cpp| <= atol + rtol * |cpp|`
@@ -22,8 +22,12 @@ C++ public facade (`gebt::api` via `tests/state_dump.cpp`) vs the Python public 
 | rollup | 15 | 1 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | static_load_bisection | 15 | 2 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | two_beam_joint | 14 | 1 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_beam_damping | 5 | 384 | 1.644e-15 | 2.823e+01 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_compound_rotation | 7 | 100 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_dynamic_composite | 5 | 200 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_generator_torque | 9 | 10 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_heavy_top | 2 | 10000 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
+| xval_heavy_top_regression | 2 | 400 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_mass_force | 1 | 1000 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_massless | 7 | 10 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
 | xval_precession | 1 | 500 | 0.000e+00 | 0.000e+00 | 1e-11 + 1e-9*abs(cpp) | ok |
@@ -51,18 +55,31 @@ otherwise taken from `<repo>/build/gebt_state_dump`. Each run rewrites this file
 
 ## Notes
 
-- **Measured difference is exactly 0.0 for every case on this checkout.**  The Python
-  package reaches the library through the C ABI, whose beam/constraint entry points
-  configure this same `gebt::api` facade (`src/api/c_api.cpp`), so both ends run the
-  same compiled code on the same input.  The tolerance above is the harness contract
-  for a Python side built differently, not slack the current result needs.
+- **Measured difference is exactly 0.0 for every case on this checkout except
+  `xval_beam_damping` (1.6e-15).**  The Python package reaches the library through the
+  C ABI, whose beam/constraint entry points configure this same `gebt::api` facade
+  (`src/api/c_api.cpp`), so both ends run the same compiled code on the same input.
+  `xval_beam_damping` is the exception because its initial velocity is an eigenvector:
+  numpy's Cholesky-reduced `eigh` and the C++ `GeneralizedEigenSolver` agree to
+  round-off, not bit for bit.  The tolerance above is the harness contract for a
+  Python side built differently, not slack the current result needs.
 - **Standalone nodes are built the same way on both sides.**  ABI v1.1 has node-only
   bodies, so the mass/spring/rotation-control cases create their hub, mass and ground
   nodes with `Model.add_node` / `InterfaceBuilder::AddNode`; `xval_massless` does the
-  same for its massless hub.  The three joint cases that predate v1.1 (`bearing_chain`,
+  same for its massless hub.  The v1.2 cases do too: the heavy top's body and ground
+  and the generator-torque train's shaft/azimuth/hub are standalone nodes on both ends.
+  The three joint cases that predate v1.1 (`bearing_chain`,
   `hub_multi_blade`, `revolute_joint`) still materialise their massless nodes as a
   zero-mass, zero-stiffness beam on both sides, and both sides drop those inert rows
   from the printed state.
+- **`xval_beam_damping` runs two models on both sides.**  The first (undeformed, any
+  dt) supplies the structural matrices for the `K v = lambda M v` eigenproblem; the
+  C++ side uses `GetMassMatrix`/`GetStiffnessMatrix` with the reduced 24x24 blocks and
+  `SetNodeVelocity`, the Python side `System.structural_matrices()` and
+  `System.set_node_velocity`.  The second model is built with the eigen-derived dt,
+  because the step size is fixed when the model/system is created on both ends; the two
+  eigensolvers give omega to 1.5e-13 relative, so the secondary dt check (1e-12
+  relative) still passes with margin.
 - **`static_load_bisection` compares part 1** (the full-load rollup), as documented on
   `mirror_static.MirrorCaseRun`; both sides still run part 2, hence `steps = 2`.
 - **`curved_bending` is driven through `step::Step()` on both sides** (the bisection),
@@ -77,13 +94,9 @@ otherwise taken from `<repo>/build/gebt_state_dump`. Each run rewrites this file
 
 ## Cases with no Python mirror (not parity candidates)
 
-The 5 `mirror_dynamic.SKIPPED` cases cannot be built through ABI v1.1,
-so neither side has a CaseRun to compare.  Their recorded reasons:
+The 1 `mirror_dynamic.SKIPPED` case(s) cannot be built through the
+public Python API, so neither side has a CaseRun to compare.  Their recorded reasons:
 
 | case | reason |
 |---|---|
-| `xval_beam_damping` | the golden's initial velocity is the first eigenvector of K v = lambda M v, obtained from ExtractSystemMatrices() (tests/xval_beam_damping.cpp:1-30).  ABI v1.1 can set an arbitrary initial velocity per beam root and per standalone node, but it exposes no system-matrix export, so that eigenvector cannot be recomputed through the binding. |
-| `xval_generator_torque` | the golden applies a generator torque through the revolute joint's torque pointer (tests/xval_generator_torque.cpp:14-16,34-49); ABI v1.1 has revolute joints but no joint torque input, so the load cannot be applied.  (The three extra massless chain nodes it also needs are no longer an obstacle: standalone nodes exist since v1.1.) |
-| `xval_heavy_top` | the model needs a 3-row spherical joint (tests/xval_heavy_top.cpp, tests/heavy_top_case.hpp); ABI v1.1 has fixed/prescribed/rigid/revolute/rotation-control constraints only -- a spherical joint is a distinct constraint kind with its own normalised-offset residual, and composing three revolutes is a different model.  (The MassElement the case also needs is available since v1.1.) |
-| `xval_heavy_top_regression` | same spherical-joint model as xval_heavy_top (tests/heavy_top_case.hpp): the 3-row joint is not one of the five ABI v1.1 constraint kinds. |
-| `xval_iea15mw` | the 11-node geometry carries a reference-twist array and per-node explicit positions (xval/data/iea15mw_beam.tsv, tests/xval_iea15mw.cpp:33-90); ABI v1.1 still derives nodes from a plain reference axis with no twist distribution, so the model cannot be rebuilt exactly (and 1000 steps are out of scope for this mirror). |
+| `xval_iea15mw` | the golden blade is an 11-node spectral element built from 26 windIO USER sections with the 2-point-per-segment Gauss-Legendre segmented rule (25 segments -> 50 refined sections and 50 quadrature points; tests/xval_iea15mw.cpp reads xval/data/iea15mw_beam.tsv).  The dump stores those 50 refined sections ALREADY twist-rotated plus the 50 quadrature points, but not the 26 untwisted user sections and not the reference-twist distribution, and the node q0 values carry no twist at all (each q0 is exactly the tangent rotation -- it matches TangentTwistToQuaternion(tangent, 0) to 7e-14 and its component about the tangent is identically 0), so a q0-based twist reconstruction yields a zero distribution.  add_beam takes USER sections + a twist distribution and re-derives its own segmented refinement, so the identical discrete model cannot be rebuilt from the dump: (a) feeding the 50 refined sections back as user sections produces 49 segments (98 refined/quadrature points with section_refinement=1), a different model measured at worst \|Delta\| = 2.2e-1 (1.6e6x the 1e-9/1e-6 criterion) by step 20; (b) reconstructing the 26 user sections from the inverse 2-point interpolation with zero twist reproduces the quadrature exactly but is still off by 1.8e-4 (8.3e3x the criterion) at step 10, because the twist rotation is missing.  Recovering the twist from the refined sections is an inverse problem (26 unknown untwisted matrices + a piecewise-linear twist distribution against 50 observed matrices) that neither the dump nor the binding exposes.  Closing it needs the explicit node/quadrature/section entry point (the low-level Model::AddBeamElement path the C++ test uses) or the untwisted sections + twist distribution in the dump -- not a tolerance relaxation. |

@@ -3,7 +3,8 @@
 // They keep a constraint call site to one readable line and keep ConstraintInput an aggregate
 // (the header declares them inside the struct without adding a constructor). Every factory leaves
 // `derive_offset` at its default `true`, so a joint's X0 is derived from the reference geometry by
-// BeamInterface::AddConstraint unless the caller deliberately pins it.
+// BeamInterface::AddConstraint unless the caller deliberately pins it. (SphericalJoint ignores the
+// flag entirely: its core counterpart has no offset argument to override.)
 #include <cstddef>
 #include <utility>
 
@@ -69,6 +70,35 @@ ConstraintInput ConstraintInput::RotationControl(std::size_t base, std::size_t t
     constraint.node_b = target;
     constraint.axis = axis;
     constraint.control = control;
+    return constraint;
+}
+
+// Ball joint. `derive_offset` is left at its default (true) like every other factory, but the kind
+// ignores it: the low-level Model::AddRigidJoint6DOFsTo3DOFs always derives X0 from the reference
+// geometry, and there is no offset argument to honour. Keeping the default true makes the stored
+// input describe what actually happens.
+ConstraintInput ConstraintInput::SphericalJoint(std::size_t base, std::size_t target) noexcept {
+    ConstraintInput constraint;
+    constraint.kind = ConstraintKind::SphericalJoint;
+    constraint.node_a = base;
+    constraint.node_b = target;
+    return constraint;
+}
+
+// Hinge with an applied torque. The axis is passed through untouched -- exactly like
+// Model::AddRevoluteJoint(..., double* torque), which neither normalises nor rejects it at build
+// time (the core normalises at evaluation and falls back to the normalised reference offset for a
+// zero axis). The torque is the initial value of `control`; BeamInterface::SetConstraintControl
+// updates the stable slot the core reads through its pointer.
+ConstraintInput ConstraintInput::RevoluteJointTorque(std::size_t base, std::size_t target,
+                                                     const Vector3& axis,
+                                                     double torque) noexcept {
+    ConstraintInput constraint;
+    constraint.kind = ConstraintKind::RevoluteJointTorque;
+    constraint.node_a = base;
+    constraint.node_b = target;
+    constraint.axis = axis;
+    constraint.control = torque;
     return constraint;
 }
 

@@ -1,7 +1,7 @@
 # gebt — Python API for libgebt
 
 ctypes binding over the C ABI in [`include/gebt/gebt_c.h`](../../include/gebt/gebt_c.h)
-(currently **C ABI v1.1**, `GEBT_ABI_VERSION == 0x00010001`).
+(currently **C ABI v1.2**, `GEBT_ABI_VERSION == 0x00010002`).
 Pure Python; the only runtime dependency is **numpy** (data exchange: structured node arrays and
 zero-copy load buffers). There is no build step and no pybind11/cffi.
 
@@ -18,7 +18,7 @@ cmake --build build -j
 # 2) point the loader at it (all three settings are optional)
 export GEBT_LIB=$PWD/build/libgebt.so
 export PYTHONPATH=$PWD/bindings/python
-python3 -c "import gebt; print(hex(gebt.abi_version()))"   # -> 0x10001
+python3 -c "import gebt; print(hex(gebt.abi_version()))"   # -> 0x10002
 ```
 
 `import gebt` does **not** load the library; it is loaded on the first `gebt.abi_version()`
@@ -71,17 +71,17 @@ with gebt.Simulation(model) as sim:          # or: sim = model.system()
 | `gebt.Simulation` | convenience shell: one model + one system, context manager. `close()` releases only its own system. |
 | `gebt.SolutionParams` | `gebt_params` as a dataclass (`dynamic`, `dt`, `rho_inf`, `atol`, `rtol`, `max_iter`, `static_load_retries`, `gravity`); `Model(...)` also takes the fields as keyword arguments. |
 | `gebt.StepResult` | `converged`, `iterations`, `solve_attempts`, `load_factor`, `linear_solve_failed`, `errors` (with `step(capture_errors=True)`). |
-| constraints | `gebt.Fixed(node)`, `gebt.Prescribed(node, u=(3,), q=(4,) wxyz)`, `gebt.RigidJoint(node_a, node_b)`, `gebt.RevoluteJoint(node_a, node_b, axis=(0, 0, 1))`, `gebt.RotationControl(node_a, node_b, axis=(0, 0, 1), control=0.0)`. |
+| constraints | `gebt.Fixed(node)`, `gebt.Prescribed(node, u=(3,), q=(4,) wxyz)`, `gebt.RigidJoint(node_a, node_b)`, `gebt.RevoluteJoint(node_a, node_b, axis=(0, 0, 1))`, `gebt.RotationControl(node_a, node_b, axis=(0, 0, 1), control=0.0)`, `gebt.SphericalJoint(node_a, node_b)` (v1.2, 3 rows), `gebt.RevoluteJointTorque(node_a, node_b, axis=(0, 0, 1), torque=0.0)` (v1.2, 5 rows + torque). |
 | `gebt.NODE_DTYPE` | numpy structured dtype of one node record (`id`, `position[7]`, `displacement[7]`, `velocity[6]`, `acceleration[6]`, `loads[6]`; 264 B, `align=True`). `gebt.NODE_COLUMNS == 32`. |
-| `gebt.CONSTRAINT_KINDS` | `gebt_constraint.kind` by name: `fixed=0`, `prescribed=1`, `rigid_joint=2`, `revolute_joint=3`, `rotation_control=4` (`CONSTRAINT_KIND_NAMES` is the inverse). |
+| `gebt.CONSTRAINT_KINDS` | `gebt_constraint.kind` by name: `fixed=0`, `prescribed=1`, `rigid_joint=2`, `revolute_joint=3`, `rotation_control=4`, `spherical_joint=5`, `revolute_joint_torque=6` (`CONSTRAINT_KIND_NAMES` is the inverse). |
 
 `System` methods: `step(strict=False, capture_errors=False)`, `set_node_load(node, loads6)`,
 `add_node_load`, `set_node_loads((N,6))`, `add_node_loads`, `clear_loads`,
-`set_tip_load(loads6)`, `set_prescribed(constraint_id, u=None, q=None)`,
-`prescribed_pose(constraint_id)`, `set_constraint_control(constraint_id, value)`,
-`read_node_states(out=None)`, `node_states()`,
-`constraint_loads()`, `save()`, `restore()`, plus `num_nodes`, `num_constraint_rows`, `time`,
-`time_step_index`, `close()` and `with`.
+`set_tip_load(loads6)`, `set_node_velocity(node, v6)`, `set_node_acceleration(node, vd6)`
+(v1.2), `set_prescribed(constraint_id, u=None, q=None)`, `prescribed_pose(constraint_id)`,
+`set_constraint_control(constraint_id, value)`, `read_node_states(out=None)`, `node_states()`,
+`constraint_loads()`, `structural_matrices()` (v1.2), `save()`, `restore()`, plus `num_nodes`,
+`num_constraint_rows`, `num_system_dofs` (v1.2), `time`, `time_step_index`, `close()` and `with`.
 
 `Model` methods: `add_beam(**kw)`, `add_node(**kw)`, `add_mass_element(node, mass)`,
 `add_spring_element(node0, node1, stiffness, undeformed_length)`, `add_constraint(descriptor)`,
@@ -183,6 +183,108 @@ body = beam.add_beam(
 )
 ```
 
+### ABI v1.2 additions
+
+v1.2 also only appends to the v1.1 surface: existing calls keep their shape and defaults, and
+`add_beam` without `twist=` behaves exactly as before.
+
+**Reference twist.** `Model.add_beam(..., twist=[(s, angle), ...])` maps to the v1.2
+`gebt_beam_input` tail arrays (`ref_twist_s` @360, `ref_twist` @368, `n_twist` @376). `s` is a
+parametric station in `[0, 1]`, `angle` the twist in radians about the material 1-axis (the beam
+tangent); the distribution is piecewise linear between stations and the usual complete one is
+`[(0.0, angle), (1.0, angle)]`. The library rotates the **section matrices** (`M_star`, `C_star`)
+by `R C R^T` at every refined section, so a twist changes the bending/torsion response without
+touching any node's reference orientation -- do **not** pre-rotate the section matrices. Stations
+are validated at `finalize()` (outside `[0, 1]`, or not strictly ascending ->
+`GebtInvalidArgumentError`, a `ValueError`), exactly like the reference-axis keypoints, so a bad
+distribution does not fail at `add_beam` but at `finalize()`.
+
+```python
+model.add_beam(
+    element_order=5, ..., root="fixed",
+    twist=[(0.0, np.pi / 2), (1.0, np.pi / 2)],   # uniform 90 deg about the beam tangent
+)
+```
+
+**`SphericalJoint` (constraint kind 5).** `gebt.SphericalJoint(node_a, node_b)` is a 3-row ball
+joint: it keeps the two node **positions** together and leaves all three rotations free.
+`node_a` is the base and `node_b` the target; the reference difference is always derived from the
+geometry, and `axis`/`offset`/`prescribed_*`/`derive_offset` are ignored by C (the Python
+descriptor does not even expose them). It adds exactly 3 constraint rows.
+
+**`RevoluteJointTorque` (constraint kind 6).** `gebt.RevoluteJointTorque(node_a, node_b,
+axis=(0, 0, 1), torque=0.0, derive_offset=True, offset=(0, 0, 0))` is a 5-row hinge like
+`RevoluteJoint` plus an applied torque about `axis`, written into the target node's rotational
+residual. `torque` (N m) is the **initial** value stored in the descriptor's `control` slot; drive
+it between steps with `System.set_constraint_control(constraint_id, torque)` (the setter now
+accepts kinds 4 and 6; a plain `RevoluteJoint`, a `SphericalJoint` and every other kind still
+raise `GebtRangeError`). Like the RotationControl angle it is an external input, not solver state:
+`save()`/`restore()` does not roll it back and the next step obeys the last value written.
+
+```python
+torque_id = model.add_constraint(
+    gebt.RevoluteJointTorque(base, root, axis=(0.0, 0.0, 1.0), torque=0.0)
+)
+model.finalize()
+sim = model.system()
+for step in range(1, 6):
+    sim.set_constraint_control(torque_id, 40.0 * step)   # N m about +z
+    sim.step()
+```
+
+**Structural matrices.** `System.num_system_dofs` (`gebt_system_matrix_dimension`) is
+`6 * num_nodes` -- the structural block dimension, **not** the solver size (the constraint rows of
+`num_constraint_rows` are assembled in a separate block and excluded). `System.structural_matrices()`
+returns `(M, K, C)`: three dense `(n, n)` row-major float64 `numpy.ndarray`s (the C ABI's two-stage
+dimension query is done internally). They are the structural mass/stiffness/damping operator of the
+beam elements plus point masses and springs at the **current** state:
+
+* constraint rows/columns are **not** included and **no elimination** is performed -- a
+  constrained node keeps its rows/columns; apply your own boundary conditions for the reduced
+  operator;
+* `K` is the tangent at the current state (geometric/initial-stress terms included); call before
+  stepping for the reference-configuration tangent;
+* `C` is the stiffness-proportional damping `diag(mu)*C`-like operator and is zero when every
+  `mu` is zero;
+* the shape is independent of the constraint count (a 5-node beam is `30 x 30` whether it has 6
+  or 23 constraint rows).
+
+```python
+mass, stiffness, damping = sim.structural_matrices()
+assert mass.shape == (sim.num_system_dofs, sim.num_system_dofs) == (30, 30)
+eigvals, eigvecs = np.linalg.eigh(stiffness, mass)   # generalised modes (K v = lambda M v)
+```
+
+**Per-node initial velocity/acceleration.** `System.set_node_velocity(node, v6)` and
+`System.set_node_acceleration(node, vd6)` (`gebt_system_set_node_velocity` /
+`gebt_system_set_node_acceleration`) overwrite the solver **state** of one node with a global-frame
+6-vector `[vx, vy, vz, wx, wy, wz]` / `[ax, ay, az, alpha_x, alpha_y, alpha_z]`. They are meant for
+initial conditions the rigid-body root field cannot express (e.g. the first eigenvector of
+`K v = lambda M v`), i.e. call them after `system()` and before the first `step()`; since they edit
+the state, `save()`/`restore()` covers them and calling them after a step changes the next step's
+starting point. The values are visible immediately through `node_states()`, and an out-of-range
+node raises `GebtRangeError` (an `IndexError`).
+
+```python
+sim = model.system()
+mass, stiffness, damping = sim.structural_matrices()
+_, eigvecs = np.linalg.eigh(stiffness, mass)
+mode = eigvecs[:, 0] * 1e-3                         # scale to a 1e-3 amplitude
+for node in range(sim.num_nodes):
+    sim.set_node_velocity(node, mode[6 * node: 6 * node + 6])
+sim.step()
+```
+
+These four capabilities are exactly the building blocks behind the four C++ cases that used to be
+`mirror_dynamic.SKIPPED` entries, and they are now wired into the mirrors:
+`xval_generator_torque` (kind 6), `xval_heavy_top` / `xval_heavy_top_regression`
+(`SphericalJoint` + `add_mass_element`), and `xval_beam_damping` (`structural_matrices()` +
+`set_node_velocity`).  The fifth entry, `xval_iea15mw`, is still skipped, but for a *discretisation*
+reason: its golden stores the 50 refined (already twist-rotated) sections of a 26-user-section
+2-point rule, not the user sections + twist distribution `add_beam(twist=...)` takes, so the exact
+discrete model cannot be rebuilt through the public API (the recorded reason includes the measured
+2.2e-1 mismatch).
+
 ### Body / node numbering (`Model`)
 
 ABI v1.1 has no body→node map either (only `Model.num_nodes`), but the numbering follows from add
@@ -207,7 +309,7 @@ numbered first regardless of add order, so `body_node_range` accounts for every 
 added **so far**: the beam node ids are final once no more `add_node` calls follow, i.e. at
 `finalize()`. The ids are the ones the finalized model and every `System` use.
 
-## Notes and limitations (ABI v1.1)
+## Notes and limitations (ABI v1.2)
 
 - **Handles are not thread safe** (each owns a mutable `last_error` slot and the solver state is
   unsynchronised): use one handle per thread. Distinct systems created from one model are
@@ -238,7 +340,9 @@ GEBT_LIB=$PWD/build/libgebt.so PYTHONPATH=$PWD/bindings/python \
 The suite covers the C ABI contract (`test_contract.py`: ABI version and layout, error mapping,
 model freeze, buffer/index rules, non-convergence, independent systems, save/restore, lifetime,
 the constraint kinds, standalone nodes, mass/spring elements, `RotationControl` plus its run-time
-setter and the v1.1 initial-condition flag), the `dynamic_composite` cross-validation golden
+setter, the v1.1 initial-condition flag, and the v1.2 additions -- reference twist, `SphericalJoint`,
+`RevoluteJointTorque` with its run-time torque setter, the structural matrix export and the per-node
+initial velocity/acceleration), the `dynamic_composite` cross-validation golden
 (`test_golden.py`: 200 steps, `|Δ| ≤ atol + rtol·|golden|`, measured worst ≈ 5.3e-10) and the
 README example (`test_readme_example.py`).
 
@@ -246,12 +350,15 @@ README example (`test_readme_example.py`).
 Python API: `mirror_static.py` / `mirror_dynamic.py` hold the case builders and expose a `CASES`
 dict keyed by ctest name (the shared `mirror_common.CaseRun` contract), so a parity harness can
 pair them with the C++ side. `test_mirror_dynamic.py` additionally covers `System.set_prescribed`,
-`System.set_constraint_control`, `RotationControl`, the mass/spring/standalone-node cases and the
-`Model` body/node numbering, and records the cases the ABI cannot express in
-`mirror_dynamic.SKIPPED` with the concrete reason.
+`System.set_constraint_control`, `RotationControl`, the mass/spring/standalone-node cases, the
+v1.2 spherical joint / joint torque / structural-matrix eigenproblem and the `Model` body/node
+numbering, and records the one case still missing a Python mirror in `mirror_dynamic.SKIPPED`
+with the concrete reason (`xval_iea15mw`; see "ABI v1.2 additions" above).
 
-Nine `xval/*.tsv` golden trajectories are reproduced through this package with the golden's own
-criterion (`|Δ| ≤ atol + rtol·|golden|`), and every run reports the measured worst:
+On this checkout the suite is **114 passed / 1 skipped** (the skip is the single
+`mirror_dynamic.SKIPPED` case, see above).  Thirteen `xval/*.tsv` golden trajectories are
+reproduced through this package with the golden's own criterion
+(`|Δ| ≤ atol + rtol·|golden|`), and every run reports the measured worst:
 
 | golden (ctest) | steps × columns | measured max&#124;Δ&#124; | criterion (atol, rtol) |
 |---|---|---|---|
@@ -264,11 +371,20 @@ criterion (`|Δ| ≤ atol + rtol·|golden|`), and every run reports the measured
 | `precession` (`xval_precession`) | 500 × 7 | 1.1e-16 | 1e-12, 1e-9 |
 | `spring_mass` (`xval_spring_mass`) | 100 samples × 14 | 1.9e-15 | 1e-12, 1e-9 |
 | `rotating_beam_revolute_joint` (`xval_revolute_joint`) | 5 × 56 | 6.2e-16 | 1e-12, 1e-9 |
+| `heavy_top` (`xval_heavy_top`) | 100 samples × 7 | 2.5e-13 | 1e-9, 5e-7 |
+| `heavy_top_regression` (`xval_heavy_top_regression`) | 40 samples × 7 | 1.6e-14 | 1e-10, 1e-6 |
+| `rotating_beam_generator_torque` (`xval_generator_torque`) | 10 × 72 | 5.5e-14 | 1e-10, 1e-8 |
+| `beam_damping` (`xval_beam_damping`) | 384 × 1 | 1.4e-15 | 1e-10, 1e-6 |
 
 The two cases that used to be documented skips (`xval_rotating_beam`, `xval_massless`) now pass
 strictly because v1.1 can express their initial state exactly
 (`add_beam(root_velocity_sets_acceleration=False)` sets the nodal velocities without the
-centripetal initial acceleration the C++ fixtures leave at zero).
+centripetal initial acceleration the C++ fixtures leave at zero), and the four v1.2 cases above
+pass because v1.2 added the constraint kinds, the structural matrix export and the per-node
+initial velocity setter.  `xval_beam_damping` additionally checks the golden's eigensolution
+metadata: the computed first mode matches the golden's `# vector initial_velocity` to 1.4e-14
+(the C++ test's own bound is 1e-8), omega to 1.5e-13 relative, and the log-decrement/frequency
+assertions (4e-4 / 1e-6) hold on the trajectory.
 
 ## Cross-language parity
 
@@ -279,7 +395,7 @@ public API and through this Python package. The C++ end is `tests/state_dump.cpp
 low-level `gebt::Model` API the `tests/*.cpp` drivers use, and prints the final node states in
 exactly the `mirror_common.CaseRun.to_text()` format the Python mirrors report.
 
-Build the dump once (it is deliberately **not** a ctest, so `ctest` stays at 38 tests):
+Build the dump once (it is deliberately **not** a ctest, so it is not part of the `ctest` gate):
 
 ```sh
 cmake -S . -B build      # only needed for a fresh checkout
@@ -300,15 +416,20 @@ The executable is taken from `$GEBT_STATE_DUMP` when set, otherwise from
 `mirror_dynamic.CASES` (minus `mirror_dynamic.SKIPPED`, which has no Python mirror construction at
 all) is compared: `steps`, `dt` and the node count must match, and every component of the
 `[ux, uy, uz, qw, qx, qy, qz]` state must satisfy `|python - cpp| <= 1e-11 + 1e-9*|cpp|`. On this
-checkout all 18 cases agree to exactly `0.0` (both ends end up in the same compiled facade); the
-tolerance is the harness contract for a Python side built differently, e.g. from another commit.
+checkout all **22** cases agree to exactly `0.0` except `xval_beam_damping` (1.6e-15), whose
+initial velocity is an eigenvector from two different eigensolvers (numpy's Cholesky-reduced
+`eigh` vs the C++ `GeneralizedEigenSolver`); the tolerance is the harness contract for a Python
+side built differently, e.g. from another commit.
 
 Each run rewrites [`tests/PARITY.md`](tests/PARITY.md) with the per-case table (nodes, steps, worst
 absolute/relative difference, tolerance, status), the skip list and the construction notes. The
 mass/spring/rotation-control cases (`xval_mass_force`, `xval_precession`, `xval_spring_mass`,
 `xval_rotation_control`, `xval_compound_rotation`, `xval_revolute_joint`) and `xval_massless`
 create their hub/mass/ground nodes with `Model.add_node` (v1.1 standalone nodes), matching
-`InterfaceBuilder::AddNode` on the C++ side. The three joint cases that predate v1.1
+`InterfaceBuilder::AddNode` on the C++ side; the v1.2 cases do the same for the heavy top's body
+and ground and for the generator-train's shaft/azimuth/hub.  `xval_beam_damping` builds two
+models on both sides (undeformed for the eigenproblem, then the eigen-derived dt) because the time
+step is fixed at model/system creation. The three joint cases that predate v1.1
 (`bearing_chain`, `hub_multi_blade`, `revolute_joint`) still use the same zero-mass "ghost beam" on
 both sides to materialise their massless nodes, and drop those inert rows from the compared state;
 `static_load_bisection` compares part 1 (the full-load rollup), matching the `CaseRun` semantics

@@ -100,6 +100,35 @@ struct BeamInterface::Impl {
         FinalizeModel();
         lambda.resize(static_cast<std::size_t>(model.Layout().n_constraint_dofs), 0.);
     }
+
+    // One structural matrix at the current state, dense and row-major (v1.2).
+    //
+    // The core returns the three blocks at once (step::ExtractSystemMatrices runs the same three
+    // parameter passes kynema does), so each public getter recomputes all three and keeps one.
+    // `which`: 0 = mass, 1 = stiffness, 2 = damping.
+    //
+    // The sparse matrices are n_dofs x n_dofs so that they share the system pattern; the structural
+    // operator is only the top-left n_system_dofs block, which is what is copied here. Constraint
+    // blocks are excluded (kynema assembles them in a separate pass too). The rows/columns of
+    // constrained nodes are kept as-is: no elimination is performed at this layer.
+    DenseMatrix DenseStructural(int which) const {
+        const auto matrices = step::ExtractSystemMatrices(model, beams, state, params);
+        const solver::SparseMat* matrix = which == 0   ? &matrices.mass
+                                          : which == 1 ? &matrices.stiffness
+                                                       : &matrices.damping;
+        const auto n = static_cast<std::size_t>(model.Layout().n_system_dofs);
+        DenseMatrix out;
+        out.rows = n;
+        out.cols = n;
+        out.values.assign(n * n, 0.);
+        for (std::size_t row = 0; row < n; ++row) {
+            for (solver::SparseMat::InnerIterator it(*matrix, static_cast<int>(row)); it; ++it) {
+                const auto col = static_cast<std::size_t>(it.col());
+                if (col < n) out.values[(row * n) + col] = it.value();
+            }
+        }
+        return out;
+    }
 };
 
 //------------------------------------------------------------------------------
@@ -365,6 +394,31 @@ std::vector<NodeData> BeamInterface::GetNodes() const {
     return nodes;
 }
 
+// v1.2: write one node's initial velocity/acceleration straight into the current State
+// (state/state.hpp:33). These are State setters, not model setters: nothing is rebuilt, and a later
+// SaveState() captures them because SaveState() copies the whole State.
+void BeamInterface::SetNodeVelocity(std::size_t node, const Vector6& velocity) {
+    if (!impl_) throw std::runtime_error("BeamInterface::SetNodeVelocity: moved-from interface");
+    if (node >= impl_->nodes.size()) {
+        throw std::out_of_range("BeamInterface::SetNodeVelocity: node " + std::to_string(node) +
+                                " is out of range (" + std::to_string(impl_->nodes.size()) +
+                                " nodes)");
+    }
+    impl_->state.v[node] = internal::ToVec6(velocity);
+}
+
+void BeamInterface::SetNodeAcceleration(std::size_t node, const Vector6& acceleration) {
+    if (!impl_) {
+        throw std::runtime_error("BeamInterface::SetNodeAcceleration: moved-from interface");
+    }
+    if (node >= impl_->nodes.size()) {
+        throw std::out_of_range("BeamInterface::SetNodeAcceleration: node " + std::to_string(node) +
+                                " is out of range (" + std::to_string(impl_->nodes.size()) +
+                                " nodes)");
+    }
+    impl_->state.vd[node] = internal::ToVec6(acceleration);
+}
+
 BodyData BeamInterface::GetBody(std::size_t body) const {
     if (!impl_) throw std::runtime_error("BeamInterface::GetBody: moved-from interface");
     if (body >= impl_->bodies.size()) {
@@ -604,13 +658,45 @@ std::size_t BeamInterface::AddConstraint(const ConstraintInput& input) {
                                                     : internal::ToVec3(input.offset);
             break;
         }
+        case ConstraintKind::SphericalJoint: {
+            require_node(input.node_a, "base");
+            require_node(input.node_b, "target");
+            constraint.type = ConstraintType::RigidJoint6DOFsTo3DOFs;
+            constraint.base = static_cast<std::uint32_t>(input.node_a);
+            constraint.target = static_cast<std::uint32_t>(input.node_b);
+            // Model::AddRigidJoint6DOFsTo3DOFs has no offset argument: it ALWAYS derives
+            // X0 = x0_target - x0_base, so derive_offset/offset have no meaning for this kind. The
+            // facade mirrors that exactly instead of letting a caller pin an X0 the core overload
+            // cannot honour (documented on ConstraintInput::SphericalJoint).
+            constraint.offset = reference_offset(input.node_a, input.node_b);
+            break;
+        }
+        case ConstraintKind::RevoluteJointTorque: {
+            require_node(input.node_a, "base");
+            require_node(input.node_b, "target");
+            constraint.type = ConstraintType::RevoluteJoint;
+            constraint.base = static_cast<std::uint32_t>(input.node_a);
+            constraint.target = static_cast<std::uint32_t>(input.node_b);
+            // Same axis and X0 semantics as Model::AddRevoluteJoint(base, target, axis, torque):
+            // the axis is stored untouched (normalised at evaluation, with the normalised reference
+            // offset as the zero-axis fallback), and X0 defaults to the reference gap. No extra
+            // validation here -- the low-level overload accepts a zero axis at build time and only
+            // the first residual evaluation rejects a hinge with neither an axis nor an offset.
+            constraint.axis = internal::ToVec3(input.axis);
+            constraint.offset = input.derive_offset ? reference_offset(input.node_a, input.node_b)
+                                                    : internal::ToVec3(input.offset);
+            break;
+        }
     }
 
-    // A RotationControl reads its commanded angle through Constraint::control (a raw pointer the
-    // core dereferences on every residual evaluation). It gets a slot in Impl::controls -- a
-    // std::deque, whose push_back never invalidates the existing slots -- and the constraint keeps
-    // that slot's address. Every other constraint type leaves control == nullptr.
-    if (input.kind == ConstraintKind::RotationControl) {
+    // Constraints that read a drive signal through Constraint::control (a raw pointer the core
+    // dereferences on every residual evaluation) get a slot in Impl::controls -- a std::deque,
+    // whose push_back never invalidates the existing slots -- and the constraint keeps that slot's
+    // address. A RotationControl reads a commanded ANGLE; a RevoluteJointTorque reads an applied
+    // TORQUE (solver/assembler.cpp:146-160). A plain RevoluteJoint deliberately leaves
+    // control == nullptr: it is a free hinge, and SetConstraintControl must reject it.
+    if (input.kind == ConstraintKind::RotationControl ||
+        input.kind == ConstraintKind::RevoluteJointTorque) {
         impl_->controls.push_back(input.control);
         constraint.control = &impl_->controls.back();
     }
@@ -662,10 +748,19 @@ void BeamInterface::SetConstraintControl(std::size_t constraint, double value) {
                                 std::to_string(constraint));
     }
     Constraint& c = impl_->constraints[constraint];
-    if (c.type != ConstraintType::RotationControl) {
+    // Two facade kinds carry a control signal: RotationControl (a commanded angle) and
+    // RevoluteJointTorque (an applied torque). Both live in the model as different core types --
+    // RotationControl and RevoluteJoint respectively -- so the TEST is on the type plus the control
+    // slot, not on the type alone: a plain ConstraintKind::RevoluteJoint has the same core type as
+    // RevoluteJointTorque (ConstraintType::RevoluteJoint) but no slot (AddConstraint leaves
+    // control == nullptr), and it must be rejected as an out_of_range, per the documented contract.
+    const bool has_control =
+        c.type == ConstraintType::RotationControl ||
+        (c.type == ConstraintType::RevoluteJoint && c.control != nullptr);
+    if (!has_control) {
         throw std::out_of_range(
             "BeamInterface::SetConstraintControl: constraint " + std::to_string(constraint) +
-            " is not a RotationControl constraint");
+            " is not a RotationControl or RevoluteJointTorque constraint");
     }
     // The slot lives in Impl::controls (see AddConstraint), and the model holds the same address,
     // so writing here is what the next residual evaluation reads. No solver rebuild is needed: the
@@ -703,6 +798,27 @@ void BeamInterface::GetConstraintLoads(std::vector<double>& out) const {
 
 std::size_t BeamInterface::NumConstraintDofs() const noexcept {
     return impl_ ? impl_->lambda.size() : 0;
+}
+
+//------------------------------------------------------------------------------
+// Structural matrices (v1.2)
+//------------------------------------------------------------------------------
+// One call per accessor: the core's ExtractSystemMatrices runs the three kynema parameter passes
+// together, so Impl::DenseStructural computes all three and keeps the requested one. See the
+// section comment in include/gebt/api/interface.hpp for what is (and is not) in these blocks.
+DenseMatrix BeamInterface::GetMassMatrix() const {
+    if (!impl_) throw std::runtime_error("BeamInterface::GetMassMatrix: moved-from interface");
+    return impl_->DenseStructural(0);
+}
+
+DenseMatrix BeamInterface::GetStiffnessMatrix() const {
+    if (!impl_) throw std::runtime_error("BeamInterface::GetStiffnessMatrix: moved-from interface");
+    return impl_->DenseStructural(1);
+}
+
+DenseMatrix BeamInterface::GetDampingMatrix() const {
+    if (!impl_) throw std::runtime_error("BeamInterface::GetDampingMatrix: moved-from interface");
+    return impl_->DenseStructural(2);
 }
 
 //------------------------------------------------------------------------------

@@ -4,9 +4,11 @@ A lightweight geometrically exact beam (GEBT) solver: Eigen/C++20 core. Port of 
 beam formulation. The scope is structural beams, with Eigen 5.x as the only third-party
 dependency. The C++ entry point is `include/gebt/`: the public facade lives in
 `include/gebt/api/` and keeps Eigen out of the boundary. The **C ABI is implemented** in
-`include/gebt/gebt_c.h` (pure C11, `GEBT_ABI_VERSION` **0x00010001** / ABI v1.1; v1.1 adds
-standalone nodes, point-mass/spring elements, the `RotationControl` constraint and a velocity-only
-root initial state on top of v1.0's beams + four constraint kinds; design recorded in
+`include/gebt/gebt_c.h` (pure C11, `GEBT_ABI_VERSION` **0x00010002** / ABI v1.2; v1.2 adds the
+reference-twist arrays, the `SphericalJoint` (3 rows) and `RevoluteJointTorque` (5 rows + torque)
+constraint kinds, dense structural mass/stiffness/damping export and per-node initial
+velocity/acceleration on top of v1.1's standalone nodes, point-mass/spring elements,
+`RotationControl` and velocity-only root initial state; design recorded in
 [docs/abi_overview.md](docs/abi_overview.md)), so Python and Julia bindings can be built on it.
 The **Python wrapper is implemented** in [`bindings/python/gebt`](bindings/python/gebt)
 (ctypes over that ABI, numpy is the only runtime dependency; design in
@@ -39,19 +41,24 @@ GEBT_LIB=$PWD/build/libgebt.so PYTHONPATH=$PWD/bindings/python \
     python3 -m pytest bindings/python/tests -q
 ```
 
-The pytest suite is **92 passed / 5 skipped**: the C ABI contract, the `dynamic_composite` golden,
-the C++-test mirrors, the cross-language parity harness, and **eight** `xval/*.tsv` trajectories
-reproduced strictly through the Python API step by step (`xval_rotating_beam` and `xval_massless`
-included -- ABI v1.1's velocity-only root initial state closed the last gap). The 5 skips are the
-cases whose capability is genuinely absent, each recorded with the missing piece in
-`mirror_dynamic.SKIPPED`. `test_parity.py` compares 18 static/dynamic cases against the C++ facade
-in `build/gebt_state_dump`; on this checkout every component agrees to exactly `0.0`
+The pytest suite is **114 passed / 1 skipped**: the C ABI contract, the `dynamic_composite` golden,
+the C++-test mirrors, the cross-language parity harness, and **thirteen** `xval/*.tsv` trajectories
+reproduced strictly through the Python API step by step (`xval_rotating_beam`, `xval_massless`,
+`xval_heavy_top`, `xval_heavy_top_regression`, `xval_generator_torque` and `xval_beam_damping`
+included -- ABI v1.1's velocity-only root initial state and ABI v1.2's spherical joint, joint
+torque, structural-matrix export and per-node initial velocity closed the last gaps). The single
+skip is `xval_iea15mw`, whose golden was built from 26 user sections + a reference-twist
+distribution and only stores the 50 already-twisted refined sections, so the high-level
+`add_beam` cannot rebuild that discrete model; the precise reason and the measured mismatch
+(2.2e-1) are in `mirror_dynamic.SKIPPED`. `test_parity.py` compares **22** static/dynamic cases
+against the C++ facade in `build/gebt_state_dump`; on this checkout every component agrees to
+exactly `0.0` except `xval_beam_damping` (1.6e-15, an eigenvector from two different eigensolvers)
 ([PARITY.md](bindings/python/tests/PARITY.md)).
 
 ## Status
 
 The numerical core is implemented and reproduces kynema-fmb's golden regression data.
-`ctest` is **38/38** green on a Release build, in ~2.3 s for the whole suite. Release is
+`ctest` is **40/40** green on a Release build, in ~2.4 s for the whole suite. Release is
 required: with `-O0` the same suite is roughly 100× slower.
 
 ### Core regressions (18)
@@ -88,18 +95,20 @@ in ctest; representative worst deviations are `xval_dynamic_composite` **5.3e-10
 **2.5e-13** (2 s / 10000 steps). Provenance, per-case tolerances and the regeneration
 workflow are in [xval/README.md](xval/README.md).
 
-### API / C ABI (6)
+### API / C ABI (8)
 
 | test | what it proves |
 |---|---|
 | `api_constraints` | Fixed / Prescribed / RigidJoint / RevoluteJoint through the facade are bit-identical to the low-level construction; also the cubic reference-line fit |
 | `api_elements` | v1.1 facade: initial-condition decomposition, standalone nodes, mass/spring elements and RotationControl, each against the equivalent low-level model |
+| `api_v12` | v1.2 facade: spherical joint, revolute joint with a torque signal, per-node initial velocity/acceleration, dense structural matrix export and the reference-twist regression, each against the equivalent low-level model (worst difference 0.0) |
 | `capi_single_beam` | the same golden through the C ABI |
-| `capi_contract` | status codes, model freeze, independent systems, save/restore, the four v1.0 constraint kinds, v1.0-descriptor rejection |
+| `capi_contract` | status codes, model freeze, independent systems, save/restore, the four v1.0 constraint kinds, older-descriptor rejection |
 | `capi_elements` | v1.1 C ABI: standalone node + mass + spring, both initial-condition modes, RotationControl control field and run-time setter, all compared step by step with the C++ facade (worst difference 0.0) |
+| `capi_v12` | v1.2 C ABI: kind 5/6 constraints, `ref_twist_s`/`ref_twist`, `gebt_system_copy_structural_matrices` and the node initial-condition setters, all compared step by step with the C++ facade (worst difference 0.0) |
 | `capi_header_c11` | `gcc -std=c11 -fsyntax-only` accepts the pure C11 header |
 
-Total: **38/38** (`18` core + `14` cross-validation + `6` API/C ABI).
+Total: **40/40** (`18` core + `14` cross-validation + `8` API/C ABI).
 
 Build with CMake 3.21 or later, a C++20 compiler and Eigen 5.x:
 
@@ -146,7 +155,7 @@ include/gebt/
   gebt_c.h    pure C11 ABI over the facade (two-level model/system handles)
 src/          implementations, one .cpp per layer, plus src/api/ for the facade and C ABI
 bindings/     Python API (ctypes over the C ABI) and its pytest suite
-tests/        the 38 ctest regressions: core, xval_*, api_*, capi_*
+tests/        the 40 ctest regressions: core, xval_*, api_*, capi_*
 xval/         kynema-fmb golden trajectories, generators and step-by-step comparison
 docs/         audit, ABI decisions, intentional deviations and the doc index
 ```

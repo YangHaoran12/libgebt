@@ -47,13 +47,46 @@ step, with the criterion recorded in the golden header (``# tol: rtol=... atol=.
   ``vx vy vz wx wy wz``, not displacement);
 * :func:`precession_trajectory` -- ``precession.tsv``;
 * :func:`spring_mass_trajectory` -- ``spring_mass.tsv`` (sampled every 10 of 1000 steps);
-* :func:`revolute_joint_trajectory` -- ``rotating_beam_revolute_joint.tsv``.
+* :func:`revolute_joint_trajectory` -- ``rotating_beam_revolute_joint.tsv``;
+* :func:`heavy_top_trajectory` -- ``heavy_top.tsv`` (v1.2 ``SphericalJoint`` + ``MassElement``
+  under gravity, sampled every 100 of 10000 steps);
+* :func:`heavy_top_regression_trajectory` -- ``heavy_top_regression.tsv`` (the fast variant of the
+  same body, sampled every 10 of 400 steps);
+* :func:`generator_torque_trajectory` -- ``rotating_beam_generator_torque.tsv`` (v1.2
+  ``RevoluteJointTorque``; rows also carry the azimuth node velocity and the joint output);
+* :func:`beam_damping_trajectory` -- ``beam_damping.tsv`` (v1.2 ``System.structural_matrices()``
+  supplies the eigenproblem whose first mode is the initial velocity; rows are the tip value).
 
 The two rotating-beam cases need ``root_velocity_sets_acceleration=False``: the C++ fixture sets
 only the nodal velocities (``v = omega x r``), so every node starts with ``vd0 = 0``.  The default
 (the v1.0 behaviour) also derives the centripetal ``vd0 = omega x (omega x r)`` from the root
 velocity and shifts the trajectory by ~2.4e-7; ABI v1.1's velocity-only decomposition is what
 makes the strict golden comparison possible again.
+
+What is still not expressible (``SKIPPED``)
+------------------------------------------
+``xval_iea15mw`` is the one remaining gap, and it is a *discretisation* gap, not an API-kind gap.
+The golden geometry is an 11-node spectral element built from 26 windIO user sections with the
+2-point-per-segment Gauss-Legendre segmented rule (25 segments -> 50 refined sections and 50
+quadrature points).  The dump stores those 50 refined sections *already twist-rotated* plus the
+50 quadrature points, but neither the 26 untwisted user sections nor the reference-twist
+distribution, and the node ``q0`` values carry no twist (each ``q0`` is exactly the tangent
+rotation: it matches ``TangentTwistToQuaternion(tangent, 0)`` to 7e-14 and its twist component
+about the tangent is identically zero).  ``add_beam`` takes USER sections + a twist distribution
+and re-derives the refinement, so the identical discrete model cannot be rebuilt from the dump:
+
+* feeding the 50 refined sections back as user sections gives 49 segments (98 refined/quadrature
+  points with ``section_refinement=1``) -- a different model, measured worst |Delta| = 2.2e-1
+  (1.6e6 x the golden's 1e-9/1e-6 criterion) at step 20;
+* reconstructing the 26 user sections from the inverse 2-point interpolation with zero twist
+  reproduces the quadrature exactly but is still off by 1.8e-4 (8.3e3 x the criterion) at step 10,
+  because the twist rotation is missing.
+
+Recovering the twist from the refined sections is an inverse problem (26 unknown untwisted
+matrices + a piecewise-linear twist distribution against 50 observed matrices) that neither the
+dump nor the binding exposes.  Closing this needs the explicit node/quadrature/section entry point
+(or the untwisted sections + twist distribution in the dump), not a tolerance relaxation; see
+``SKIPPED``.
 """
 
 from __future__ import annotations
@@ -83,6 +116,11 @@ __all__ = [
     "precession_trajectory",
     "spring_mass_trajectory",
     "revolute_joint_trajectory",
+    "heavy_top_trajectory",
+    "heavy_top_regression_trajectory",
+    "generator_torque_trajectory",
+    "beam_damping_trajectory",
+    "beam_damping_eigenvector",
     "two_beam_joint_results",
     "bearing_chain_results",
     "hub_multi_blade_results",
@@ -283,7 +321,11 @@ def _displacements(system: gebt.System) -> np.ndarray:
 # ---------------------------------------------------------------------------------------------
 @dataclass
 class Golden:
-    """One ``xval/golden/*.tsv`` file: metadata header + one row per recorded step."""
+    """One ``xval/golden/*.tsv`` file: metadata header + one row per recorded step.
+
+    ``vectors`` holds the ``# vector <name>: v1 v2 ...`` metadata lines (e.g. the initial velocity
+    and the eigensolution ``beam_damping.tsv`` carries); everything else is scalar header metadata.
+    """
 
     case: str
     columns: list
@@ -293,6 +335,7 @@ class Golden:
     atol: float = 1e-8
     step_gap: int = 1
     path: str = ""
+    vectors: dict = field(default_factory=dict)
 
 
 def load_golden(case_or_path: str) -> Golden:
@@ -319,6 +362,10 @@ def load_golden(case_or_path: str) -> Golden:
                     golden.case = value
                 elif key == "columns":
                     golden.columns = value.split()
+                elif key.startswith("vector "):
+                    golden.vectors[key[len("vector "):].strip()] = [
+                        float(token) for token in value.split()
+                    ]
                 elif key == "tol":
                     for token in value.split():
                         name, _, number = token.partition("=")
@@ -445,41 +492,34 @@ def check_golden(rows, golden: Golden, label: str = "") -> GoldenMeasurement:
     return measurement
 
 
-#: ctest cases that still cannot be expressed through ABI v1.1, with the concrete reason.
-#: ABI v1.1 closed the v1 gaps that used to be listed here: standalone nodes (``Model.add_node``),
-#: point masses (``Model.add_mass_element``), springs (``Model.add_spring_element``),
-#: ``RotationControl`` / ``System.set_constraint_control`` and the velocity-only root initial state
-#: (``add_beam(root_velocity_sets_acceleration=False)``).  The entries below name the capability
-#: that is genuinely absent, not a v1 limitation.
+#: ctest cases that still cannot be expressed through the public Python API, with the concrete
+#: reason.  ABI v1.2 closed every *capability* gap that used to be listed here: spherical joints
+#: (kind 5), applied joint torque (kind 6 + ``set_constraint_control``), reference twist,
+#: ``System.structural_matrices()`` and the per-node initial velocity/acceleration setters.  The
+#: single entry left is a *discretisation* gap, not a missing constraint kind.
 SKIPPED = {
-    "xval_generator_torque": (
-        "the golden applies a generator torque through the revolute joint's torque pointer "
-        "(tests/xval_generator_torque.cpp:14-16,34-49); ABI v1.1 has revolute joints but no joint "
-        "torque input, so the load cannot be applied.  (The three extra massless chain nodes it "
-        "also needs are no longer an obstacle: standalone nodes exist since v1.1.)"
-    ),
-    "xval_heavy_top": (
-        "the model needs a 3-row spherical joint (tests/xval_heavy_top.cpp, "
-        "tests/heavy_top_case.hpp); ABI v1.1 has fixed/prescribed/rigid/revolute/rotation-control "
-        "constraints only -- a spherical joint is a distinct constraint kind with its own "
-        "normalised-offset residual, and composing three revolutes is a different model.  (The "
-        "MassElement the case also needs is available since v1.1.)"
-    ),
-    "xval_heavy_top_regression": (
-        "same spherical-joint model as xval_heavy_top (tests/heavy_top_case.hpp): the 3-row joint "
-        "is not one of the five ABI v1.1 constraint kinds."
-    ),
-    "xval_beam_damping": (
-        "the golden's initial velocity is the first eigenvector of K v = lambda M v, obtained from "
-        "ExtractSystemMatrices() (tests/xval_beam_damping.cpp:1-30).  ABI v1.1 can set an "
-        "arbitrary initial velocity per beam root and per standalone node, but it exposes no "
-        "system-matrix export, so that eigenvector cannot be recomputed through the binding."
-    ),
     "xval_iea15mw": (
-        "the 11-node geometry carries a reference-twist array and per-node explicit positions "
-        "(xval/data/iea15mw_beam.tsv, tests/xval_iea15mw.cpp:33-90); ABI v1.1 still derives nodes "
-        "from a plain reference axis with no twist distribution, so the model cannot be rebuilt "
-        "exactly (and 1000 steps are out of scope for this mirror)."
+        "the golden blade is an 11-node spectral element built from 26 windIO USER sections with "
+        "the 2-point-per-segment Gauss-Legendre segmented rule (25 segments -> 50 refined sections "
+        "and 50 quadrature points; tests/xval_iea15mw.cpp reads xval/data/iea15mw_beam.tsv).  The "
+        "dump stores those 50 refined sections ALREADY twist-rotated plus the 50 quadrature "
+        "points, but not the 26 untwisted user sections and not the reference-twist distribution, "
+        "and the node q0 values carry no twist at all (each q0 is exactly the tangent rotation -- "
+        "it matches TangentTwistToQuaternion(tangent, 0) to 7e-14 and its component about the "
+        "tangent is identically 0), so a q0-based twist reconstruction yields a zero "
+        "distribution.  add_beam takes USER sections + a twist distribution and re-derives its "
+        "own segmented refinement, so the identical discrete model cannot be rebuilt from the "
+        "dump: (a) feeding the 50 refined sections back as user sections produces 49 segments "
+        "(98 refined/quadrature points with section_refinement=1), a different model measured at "
+        "worst |Delta| = 2.2e-1 (1.6e6x the 1e-9/1e-6 criterion) by step 20; (b) reconstructing "
+        "the 26 user sections from the inverse 2-point interpolation with zero twist reproduces "
+        "the quadrature exactly but is still off by 1.8e-4 (8.3e3x the criterion) at step 10, "
+        "because the twist rotation is missing.  Recovering the twist from the refined sections "
+        "is an inverse problem (26 unknown untwisted matrices + a piecewise-linear twist "
+        "distribution against 50 observed matrices) that neither the dump nor the binding "
+        "exposes.  Closing it needs the explicit node/quadrature/section entry point (the "
+        "low-level Model::AddBeamElement path the C++ test uses) or the untwisted sections + "
+        "twist distribution in the dump -- not a tolerance relaxation."
     ),
 }
 
@@ -863,6 +903,323 @@ def revolute_joint_trajectory() -> tuple[list, CaseRun]:
 
 
 # ---------------------------------------------------------------------------------------------
+# xval_heavy_top / xval_heavy_top_regression (tests/xval_heavy_top.cpp,
+# tests/xval_heavy_top_regression.cpp, tests/heavy_top_case.hpp): the classic heavy top -- a rigid
+# body (m = 15, J = diag(0.234375, 0.46875, 0.234375)) at (0, 1, 0) spinning under gravity, held by
+# a 3-row spherical joint to a fixed ground node.  The two variants differ only in the initial
+# acceleration and the step parameters.  Golden columns are the body node's [u, r].
+# ---------------------------------------------------------------------------------------------
+#: tests/heavy_top_case.hpp:27-31: the point mass/rigid body, material frame == global frame.
+HEAVY_TOP_MASS = np.diag([15.0, 15.0, 15.0, 0.234375, 0.46875, 0.234375])
+HEAVY_TOP_BODY_X0 = (0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+#: v0 = omega x x for omega = (0, 150, -4.61538) and x = (0, 1, 0).
+HEAVY_TOP_BODY_V0 = (4.61538, 0.0, 0.0, 0.0, 150.0, -4.61538)
+HEAVY_TOP_GRAVITY = (0.0, 0.0, -9.81)
+#: tests/xval_heavy_top.cpp:39-40 and tests/xval_heavy_top_regression.cpp:22-23.
+HEAVY_TOP_VD0 = (0.0, 0.0, -0.654, -692.307, 0.0, 0.0)
+HEAVY_TOP_REGRESSION_VD0 = (
+    0.0,
+    -21.3017325444,
+    -30.9608307692,
+    661.3461692307691919,
+    0.0,
+    0.0,
+)
+
+
+def _heavy_top_trajectory(name, golden_name, vd0, *, dt, rho_inf, atol, rtol, max_iter):
+    """Run one heavy-top variant; return ``(per-sample body rows, CaseRun)``.
+
+    The body is a pure v1.2 standalone node + ``add_mass_element``; the spherical joint is
+    ``gebt.SphericalJoint`` (3 rows), whose reference offset the C side always derives from the
+    geometry, exactly like the low-level ``AddRigidJoint6DOFsTo3DOFs``.  The ground node keeps the
+    C++ model's 6-dof ``Fixed`` (the spherical joint only reads positions, so a position-only
+    ground and a 6-dof fixed ground are the same model).
+    """
+    golden = load_golden(golden_name)
+    steps = int(golden.steps[-1])
+    samples = set(golden.steps)
+    model = _new_model(
+        dynamic=True,
+        dt=dt,
+        rho_inf=rho_inf,
+        atol=atol,
+        rtol=rtol,
+        max_iter=max_iter,
+        gravity=HEAVY_TOP_GRAVITY,
+    )
+    body = model.add_node(x0=HEAVY_TOP_BODY_X0, v0=HEAVY_TOP_BODY_V0, vd0=vd0)
+    model.add_mass_element(body, HEAVY_TOP_MASS)
+    ground = model.add_node()
+    model.add_constraint(gebt.SphericalJoint(body, ground))
+    model.add_constraint(gebt.Fixed(ground))
+    rows = []
+    final = None
+    with _finalized_system(model) as system:
+        for step_index in range(1, steps + 1):
+            system.step(strict=True)
+            if step_index not in samples:
+                continue
+            final = _displacements(system)
+            rows.append(final[body].copy())
+    assert final is not None
+    return rows, CaseRun(name=name, steps=steps, dt=dt, states=final)
+
+
+def heavy_top_trajectory():
+    """Run ``xval_heavy_top`` (dt = 2e-4, 10000 steps, golden sampled every 100)."""
+    return _heavy_top_trajectory(
+        "xval_heavy_top",
+        "heavy_top",
+        HEAVY_TOP_VD0,
+        dt=2e-4,
+        rho_inf=0.9,
+        atol=1e-7,
+        rtol=1e-6,
+        max_iter=15,
+    )
+
+
+def heavy_top_regression_trajectory():
+    """Run ``xval_heavy_top_regression`` (dt = 2e-3, 400 steps, golden sampled every 10)."""
+    return _heavy_top_trajectory(
+        "xval_heavy_top_regression",
+        "heavy_top_regression",
+        HEAVY_TOP_REGRESSION_VD0,
+        dt=2e-3,
+        rho_inf=0.9,
+        atol=1e-5,
+        rtol=1e-3,
+        max_iter=10,
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_generator_torque (tests/xval_generator_torque.cpp): the rotating-beam fixture driven
+# through a massless rotor train -- fixed shaft base -> RevoluteJointTorque (axis z, 100 N m) ->
+# azimuth node -> RigidJoint -> hub at (0, 0, 1) -> RigidJoint -> beam root.  rho_inf = 0 (maximum
+# numerical damping), 10 steps of dt = 0.01 s, no initial spin: the torque drives the train.
+#
+# Golden columns: the 9 nodes' [u, r] (6 beam nodes, then shaft, azimuth, hub) + the azimuth node
+# velocity (6) + the revolute joint output (3) = 72.  The joint output is what the core writes in
+# solver::CalculateConstraintOutput and is not on the C ABI, so it is reconstructed here from the
+# CONVERGED node state with the same formula (src/solver/constraints.cpp:220-236).
+# ---------------------------------------------------------------------------------------------
+GENERATOR_TORQUE = 100.0
+GENERATOR_TORQUE_STEPS = 10
+_GENERATOR_AXIS = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+
+def _rotation_vector(q) -> np.ndarray:
+    """``math::QuaternionToRotationVector`` (src/math/quaternion.cpp:96-110)."""
+    scalar = float(q[0])
+    theta = 2.0 * np.arccos(scalar)
+    sin_half_theta = np.sqrt(max(0.0, 1.0 - scalar * scalar))
+    if sin_half_theta > 1e-12:
+        return theta * np.asarray(q[1:], dtype=np.float64) / sin_half_theta
+    return np.zeros(3)
+
+
+def _rotate_by_quaternion(q, v) -> np.ndarray:
+    """``math::RotateVectorByQuaternion`` (src/math/quaternion.cpp:28-37), q = (w, x, y, z)."""
+    w, x, y, z = (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+    rotation = np.array(
+        [
+            [w * w + x * x - y * y - z * z, 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+            [2.0 * (x * y + w * z), w * w - x * x + y * y - z * z, 2.0 * (y * z - w * x)],
+            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), w * w - x * x - y * y + z * z],
+        ]
+    )
+    return rotation @ np.asarray(v, dtype=np.float64)
+
+
+def _revolute_joint_output(states, node: int, axis) -> np.ndarray:
+    """``solver::CalculateConstraintOutput`` for a revolute joint whose target is ``node``.
+
+    Projects the node's rotation vector, angular velocity and angular acceleration onto the joint
+    axis carried by the current configuration ([rotation about the axis, omega, alpha]).
+    """
+    rotation = np.asarray(states["displacement"][node][3:7], dtype=np.float64)
+    rotated_axis = _rotate_by_quaternion(rotation, axis)
+    return np.array(
+        [
+            float(np.dot(rotated_axis, _rotation_vector(rotation))),
+            float(np.dot(rotated_axis, np.asarray(states["velocity"][node][3:6], np.float64))),
+            float(np.dot(rotated_axis, np.asarray(states["acceleration"][node][3:6], np.float64))),
+        ]
+    )
+
+
+def generator_torque_trajectory():
+    """Run ``xval_generator_torque``; return ``(per-step (72,) rows, CaseRun)``.
+
+    ``CaseRun.states`` holds the final displacement of the 9 nodes in the golden's column order
+    (the six beam nodes, then shaft, azimuth, hub); the per-step rows additionally carry the
+    azimuth velocity and the revolute joint output.
+    """
+    golden = load_golden("rotating_beam_generator_torque")
+    steps = len(golden.steps)
+    assert steps == GENERATOR_TORQUE_STEPS
+    model = _new_model(dynamic=True, dt=TIME_STEP, rho_inf=0.0, max_iter=5)
+    beam = _add_rotating_beam(model)
+    # Standalone nodes are numbered before the beam nodes, whatever the add order; the root id is
+    # read after the last add_node call, when the numbering is final (Model's documented rule).
+    shaft = model.add_node()
+    azimuth = model.add_node()
+    hub = model.add_node(x0=(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0))
+    root = model.root_node(beam)
+    model.add_constraint(gebt.Fixed(shaft))
+    model.add_constraint(
+        gebt.RevoluteJointTorque(
+            shaft, azimuth, axis=tuple(_GENERATOR_AXIS), torque=GENERATOR_TORQUE
+        )
+    )
+    model.add_constraint(gebt.RigidJoint(azimuth, hub))
+    model.add_constraint(gebt.RigidJoint(hub, root))
+    node_order = model.body_nodes(beam) + [shaft, azimuth, hub]
+    rows = []
+    final = None
+    with _finalized_system(model) as system:
+        for _ in range(steps):
+            system.step(strict=True)
+            states = system.node_states()
+            displacement = np.ascontiguousarray(states["displacement"], dtype=np.float64)
+            row = np.concatenate(
+                [
+                    np.concatenate([displacement[node] for node in node_order]),
+                    np.asarray(states["velocity"][azimuth], dtype=np.float64),
+                    _revolute_joint_output(states, azimuth, _GENERATOR_AXIS),
+                ]
+            )
+            rows.append(row)
+            final = displacement[node_order]
+    return rows, CaseRun(
+        name="xval_generator_torque", steps=steps, dt=TIME_STEP, states=final
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_beam_damping (tests/xval_beam_damping.cpp): clamped 5-node composite beam with a DIAGONAL
+# stiffness and stiffness-proportional damping mu = {1e-4, 4e-4, 2e-4, 3e-4, 2e-4, 4e-4}.  The
+# initial velocity is the first eigenvector of K v = lambda M v at the undeformed state (the v1.2
+# structural matrix export), scaled so the dominant tip component equals 1e-3 * omega; the run
+# covers 1.5 periods at 256 steps per (damped) period with rho_inf = 1 (no numerical damping).
+# ---------------------------------------------------------------------------------------------
+BEAM_DAMPING_NODES = 5
+BEAM_DAMPING_STEPS_PER_CYCLE = 256
+BEAM_DAMPING_MASS = np.diag(
+    [8.538e-2, 8.538e-2, 8.538e-2, 1.4433e-2, 0.40972e-2, 1.0336e-2]
+)
+#: tests/xval_beam_damping.cpp:31-45: diagonal on purpose, so mu is exercised per direction.
+BEAM_DAMPING_STIFFNESS = np.diag(
+    [1368.17e3, 88.56e3, 38.78e3, 16.9600e3, 59.1200e3, 141.470e3]
+)
+BEAM_DAMPING_MU = (1e-4, 4e-4, 2e-4, 3e-4, 2e-4, 4e-4)
+
+
+def _beam_damping_model(dt: float) -> gebt.Model:
+    """The beam-damping beam (tests/xval_beam_damping.cpp:59-78)."""
+    model = _new_model(dynamic=True, dt=dt, rho_inf=1.0, max_iter=5)
+    model.add_beam(
+        element_order=BEAM_DAMPING_NODES - 1,
+        quadrature="gauss-legendre",
+        style="whole-beam",
+        section_refinement=6,  # 7-point Gauss-Legendre over the whole beam
+        ref_axis=[(0.0, (0.0, 0.0, 0.0)), (1.0, (10.0, 0.0, 0.0))],
+        sections=[(0.0, BEAM_DAMPING_MASS, BEAM_DAMPING_STIFFNESS),
+                  (1.0, BEAM_DAMPING_MASS, BEAM_DAMPING_STIFFNESS)],
+        damping=BEAM_DAMPING_MU,
+        root="fixed",
+    )
+    return model
+
+
+def _generalized_eigenvector(stiffness, mass) -> tuple:
+    """Smallest eigenvalue and eigenvector of ``K v = lambda M v`` with ``K``/``M`` symmetric.
+
+    ``numpy.linalg.eigh`` only solves the standard symmetric problem, so ``M = L L^T`` (Cholesky)
+    is used to form the equivalent standard problem ``A y = lambda y`` with
+    ``A = L^-1 K L^-T``, and the eigenvector maps back as ``v = L^-T y``.  The returned vector is
+    normalized like the C++ side: unit M-norm (an eigenvector of the generalized problem).
+    """
+    cholesky = np.linalg.cholesky(mass)
+    standard = np.linalg.solve(cholesky, np.linalg.solve(cholesky, stiffness).T)
+    values, vectors = np.linalg.eigh(standard)
+    return float(values[0]), np.linalg.solve(cholesky.T, vectors[:, 0])
+
+
+def beam_damping_eigenvector() -> dict:
+    """Recompute the golden's eigensolution from ``System.structural_matrices()``.
+
+    Returns ``omega``, ``zeta``, the scaled mode shape, the derived time step and the worst
+    difference from the golden's ``# vector initial_velocity``.  The reduced operator drops the
+    clamped root's six dofs (rows/columns 0..5 of the exported n = 30 operator); the C++ test does
+    the same on its ``ExtractSystemMatrices`` blocks.
+    """
+    golden = load_golden("beam_damping")
+    reference_velocity = np.asarray(golden.vectors["initial_velocity"], dtype=np.float64)
+    model = _beam_damping_model(1e-4)  # any dt: the structural matrices are state, not dt, based
+    with _finalized_system(model) as system:
+        mass, stiffness, _damping = system.structural_matrices()
+        assert mass.shape == (system.num_system_dofs, system.num_system_dofs)
+        assert system.num_system_dofs == 6 * system.num_nodes == 30
+    reduced_mass = mass[6:, 6:]
+    reduced_stiffness = stiffness[6:, 6:]
+    eigenvalue, mode = _generalized_eigenvector(reduced_stiffness, reduced_mass)
+    omega = np.sqrt(eigenvalue)
+    # Dominant tip direction among translation + torsion, exactly as the C++ test selects it.
+    direction = int(np.argmax(np.abs(mode[-6:][:4])))
+    zeta = BEAM_DAMPING_MU[direction] * omega / 2.0
+    mode = mode * (1.0e-3 * omega / mode[-6:][direction])
+    sign = 1.0 if float(np.dot(mode, reference_velocity)) >= 0.0 else -1.0
+    velocity_error = float(np.max(np.abs(sign * mode - reference_velocity)))
+    dt = 2.0 * np.pi / (
+        omega * np.sqrt(1.0 - zeta * zeta) * BEAM_DAMPING_STEPS_PER_CYCLE
+    )
+    return dict(
+        omega=omega,
+        zeta=zeta,
+        direction=direction,
+        mode=mode,
+        dt=dt,
+        velocity_error=velocity_error,
+        reference_velocity=reference_velocity,
+        reference_eigen=np.asarray(golden.vectors["eigen"], dtype=np.float64),
+        reference_step_size=float(golden.vectors["step_size"][0]),
+    )
+
+
+def beam_damping_trajectory():
+    """Run ``xval_beam_damping``; return ``(per-step (1,) tip rows, CaseRun)``.
+
+    The initial velocity is the *computed* eigenvector (not the golden's), so this both pins the
+    v1.2 matrix export / per-node velocity setter and the damping path; the golden's own
+    ``# vector initial_velocity`` is only used to fix the arbitrary sign of an eigenvector.
+    """
+    analysis = beam_damping_eigenvector()
+    golden = load_golden("beam_damping")
+    steps = int(golden.steps[-1])
+    samples = set(golden.steps)
+    assert samples == set(range(1, steps + 1))  # the golden samples every step
+    mode = analysis["mode"]
+    direction = analysis["direction"]
+    dt = analysis["dt"]
+    model = _beam_damping_model(dt)
+    rows = []
+    final = None
+    with _finalized_system(model) as system:
+        for node in range(1, BEAM_DAMPING_NODES):  # node 0 is the clamped root
+            system.set_node_velocity(node, mode[(node - 1) * 6:(node - 1) * 6 + 6])
+        for step_index in range(1, steps + 1):
+            system.step(strict=True)
+            final = _displacements(system)
+            tip_value = float(final[-1][direction + (1 if direction >= 3 else 0)])
+            rows.append(np.array([tip_value]))
+    assert final is not None
+    return rows, CaseRun(name="xval_beam_damping", steps=steps, dt=dt, states=final)
+
+
+# ---------------------------------------------------------------------------------------------
 # two_beam_joint (tests/two_beam_joint.cpp): two independent 7-node beams (x in [0,10] and
 # [10,20]), beam A's root clamped, A's tip rigidly jointed to B's root, transverse load Fz on
 # B's tip; static solve for F = 1, 10, 100, 1000.
@@ -1188,6 +1545,10 @@ CASES = {
     "xval_precession": lambda: precession_trajectory()[1],
     "xval_spring_mass": lambda: spring_mass_trajectory()[1],
     "xval_revolute_joint": lambda: revolute_joint_trajectory()[1],
+    "xval_heavy_top": lambda: heavy_top_trajectory()[1],
+    "xval_heavy_top_regression": lambda: heavy_top_regression_trajectory()[1],
+    "xval_generator_torque": lambda: generator_torque_trajectory()[1],
+    "xval_beam_damping": lambda: beam_damping_trajectory()[1],
     "two_beam_joint": two_beam_joint_case,
     "bearing_chain": bearing_chain_case,
     "hub_multi_blade": hub_multi_blade_case,

@@ -98,6 +98,32 @@ struct StepDiagnostics {
 };
 
 //------------------------------------------------------------------------------
+// DenseMatrix: Eigen-free dense matrix export (v1.2)
+//------------------------------------------------------------------------------
+/**
+ * @brief A dense matrix crossing the public boundary: POD, row-major, Eigen-free.
+ *
+ * Same boundary rule as every other public type (types.hpp): the solver speaks Eigen, the caller
+ * gets std::vector<double>. For the C ABI this maps onto
+ *
+ *     struct { size_t rows; size_t cols; double* values; }   // values row-major
+ *
+ * with no conversion pass, which is why the storage is a flat vector and not a vector of rows.
+ *
+ * Returned by BeamInterface::GetMassMatrix / GetStiffnessMatrix / GetDampingMatrix.
+ */
+struct DenseMatrix {
+    /// Number of rows.
+    std::size_t rows{0};
+
+    /// Number of columns.
+    std::size_t cols{0};
+
+    /// Row-major values, size rows * cols: element (i, j) is values[i * cols + j].
+    std::vector<double> values;
+};
+
+//------------------------------------------------------------------------------
 // BeamInterface
 //------------------------------------------------------------------------------
 /**
@@ -203,6 +229,38 @@ public:
      * @throws nothing.
      */
     [[nodiscard]] std::vector<NodeData> GetNodes() const;
+
+    /**
+     * @brief Overwrites one node's initial velocity in the CURRENT State. v1.2.
+     *
+     * @param node node id
+     * @param velocity [vx, vy, vz, wx, wy, wz] in the GLOBAL frame.
+     *
+     * Writes State::v[node] directly (state/state.hpp:33), so it is meant to be called after
+     * Build() and BEFORE the first Step() to set a custom initial condition that neither the
+     * builder's rigid-body root field (RootInput::velocity) nor a beam's per-node construction can
+     * express -- e.g. a modal initial velocity, or a non-rigid field on a multi-body model.
+     *
+     * It edits the current state, not the model: SaveState()/RestoreState() copy the whole State,
+     * so a value set here is captured by SaveState() and comes back on RestoreState() just like any
+     * other state component. Calling it after Step() changes the state the NEXT step starts from,
+     * which is legal but rarely what a caller means; prefer Step() results instead.
+     *
+     * @throws std::out_of_range if node >= NumNodes().
+     */
+    void SetNodeVelocity(std::size_t node, const Vector6& velocity);
+
+    /**
+     * @brief Overwrites one node's initial acceleration in the CURRENT State. v1.2.
+     *
+     * Same contract as SetNodeVelocity (which see): writes State::vd[node], meant for a custom
+     * initial condition before the first Step(); SaveState()/RestoreState() cover it because they
+     * copy the whole State.
+     *
+     * @param acceleration [ax, ay, az, alpha_x, alpha_y, alpha_z] in the GLOBAL frame.
+     * @throws std::out_of_range if node >= NumNodes().
+     */
+    void SetNodeAcceleration(std::size_t node, const Vector6& acceleration);
 
     /// @brief Body description (node numbering and geometry).
     /// @throws std::out_of_range if body >= NumBodies().
@@ -322,22 +380,28 @@ public:
     void SetConstraintDisplacement(std::size_t constraint, const Pose& u);
 
     /**
-     * @brief Updates a RotationControl constraint's commanded angle at run time.
+     * @brief Updates a RotationControl or RevoluteJointTorque constraint's drive signal at run
+     * time. v1.2: RevoluteJointTorque was added.
      *
      * @param constraint id returned by AddConstraint, for a ConstraintKind::RotationControl
-     * @param value commanded relative rotation about the constraint's axis. RADIANS.
+     * (commanded angle, RADIANS) or a ConstraintKind::RevoluteJointTorque (applied torque, N m)
+     * @param value the new drive signal about the constraint's axis (angle or torque, see above)
      *
      * The core reads the value through a pointer on every residual evaluation
      * (model/model.hpp:95-110, `Constraint::control`), so this is the intended way to drive a pitch
-     * or yaw bearing between steps. The facade stores that value in stable storage owned by the
-     * interface, so the pointer never dangles even as more constraints are added.
+     * or yaw bearing, or a generator torque, between steps. The facade stores that value in stable
+     * storage owned by the interface, so the pointer never dangles even as more constraints are
+     * added. A plain ConstraintKind::RevoluteJoint has NO control slot: it is a free hinge, and
+     * this method rejects it.
      *
-     * NOT PART OF SaveState()/RestoreState(): the commanded angle is an EXTERNAL INPUT, not part of
+     * NOT PART OF SaveState()/RestoreState(): the drive signal is an EXTERNAL INPUT, not part of
      * the state. kynema's rollback behaves the same way -- restoring a state restores x/v/vd and the
      * multipliers, never the drive signal the caller is holding. A caller that wants a
-     * synchronised angle must set it after RestoreState() themselves.
+     * synchronised angle or torque must set it after RestoreState() themselves.
      *
-     * @throws std::out_of_range if the id is not a RotationControl constraint, or is out of range.
+     * @throws std::out_of_range if the id is out of range, or names a constraint that is neither a
+     * RotationControl nor a RevoluteJointTorque (Fixed, Prescribed, RigidJoint, SphericalJoint and
+     * a plain RevoluteJoint all land here).
      * @throws std::runtime_error if the interface was moved from.
      */
     void SetConstraintControl(std::size_t constraint, double value);
@@ -353,6 +417,41 @@ public:
 
     /// @brief Total number of constraint rows (= size of the multiplier vector).
     [[nodiscard]] std::size_t NumConstraintDofs() const noexcept;
+
+    //---- structural matrices (v1.2) --------------------------------------------------------------
+    //
+    // The mass / stiffness / damping blocks of the structural system at the CURRENT state, in the
+    // same three parameter passes as kynema's ExtractSystemMatrices
+    // (src/step/extract_system_matrices.hpp:36-136, ported as
+    // gebt::step::ExtractSystemMatrices in include/gebt/step/step.hpp:26-38):
+    //
+    //   mass       beta_prime = 1, gamma_prime = 0, include_stiffness = false
+    //   stiffness  beta_prime = 0, gamma_prime = 0, include_stiffness = true, no tangent
+    //   damping    beta_prime = 0, gamma_prime = 1, include_stiffness = false
+    //
+    // WHAT IS IN THE MATRICES, and what is deliberately not:
+    //   * They are the STRUCTURAL operator only: beam elements plus point masses/springs. Constraint
+    //     blocks are NOT included -- the core assembles those in a separate pass, exactly as kynema
+    //     does. That is why each matrix is n_system_dofs x n_system_dofs (== 6 * NumNodes()) while
+    //     the solver's full system is n_system_dofs + NumConstraintDofs() square.
+    //   * The rows/columns of CONSTRAINED nodes are still present, with their original values: this
+    //     package performs NO elimination. A caller that wants the reduced operator applies its own
+    //     boundary conditions (the verification cases drop the clamped root rows/columns).
+    //   * The stiffness matrix is the tangent at the current state (initial-stress/geometric
+    //     terms included when include_stiffness is on), not a constant linearisation about the
+    //     reference configuration; call it before stepping for the reference-configuration one.
+
+    /// @brief Structural mass block at the current state. n_system_dofs square, see above.
+    /// @throws std::runtime_error if the interface was moved from.
+    [[nodiscard]] DenseMatrix GetMassMatrix() const;
+
+    /// @brief Structural stiffness/tangent block at the current state. n_system_dofs square.
+    /// @throws std::runtime_error if the interface was moved from.
+    [[nodiscard]] DenseMatrix GetStiffnessMatrix() const;
+
+    /// @brief Structural damping block at the current state. n_system_dofs square.
+    /// @throws std::runtime_error if the interface was moved from.
+    [[nodiscard]] DenseMatrix GetDampingMatrix() const;
 
     //---- solver parameters ---------------------------------------------------------------------
     // No accessor returning the internal StepParameters type: it would pull

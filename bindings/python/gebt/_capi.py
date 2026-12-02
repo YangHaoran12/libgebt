@@ -2,7 +2,7 @@
 
 This module owns everything layout-related:
 
-* the ctypes structs and the frozen ABI v1.1 sizes (asserted at import time);
+* the ctypes structs and the frozen ABI v1.2 sizes (asserted at import time);
 * :data:`NODE_DTYPE`, the numpy structured dtype that matches ``gebt_node_data`` (264 B);
 * the shared-library loader (``GEBT_LIB`` -> package ``_libs/`` -> repo ``build/`` ->
   ``find_library``);
@@ -58,7 +58,7 @@ __all__ = [
 # ---------------------------------------------------------------------------------------------
 # Version, status codes and error-message size (frozen by include/gebt/gebt_c.h)
 # ---------------------------------------------------------------------------------------------
-GEBT_ABI_VERSION = 0x00010001
+GEBT_ABI_VERSION = 0x00010002
 ABI_VERSION = GEBT_ABI_VERSION  # convenience alias
 _ABI_MAJOR = (GEBT_ABI_VERSION >> 16) & 0xFFFF
 GEBT_ERROR_MESSAGE_MAX = 1024
@@ -70,8 +70,10 @@ CONSTRAINT_KINDS = {
     "rigid_joint": 2,
     "revolute_joint": 3,
     "rotation_control": 4,
+    "spherical_joint": 5,
+    "revolute_joint_torque": 6,
 }
-#: Inverse of :data:`CONSTRAINT_KINDS` (0..4 -> name).
+#: Inverse of :data:`CONSTRAINT_KINDS` (0..6 -> name).
 CONSTRAINT_KIND_NAMES = {value: name for name, value in CONSTRAINT_KINDS.items()}
 
 GEBT_OK = 0
@@ -236,7 +238,7 @@ class Section(ctypes.Structure):
 
 
 class BeamInput(ctypes.Structure):
-    """One beam body descriptor. 360 B (v1.1: +``root_velocity_sets_acceleration`` @352)."""
+    """One beam body descriptor. 384 B (v1.2: +``ref_twist_s``/``ref_twist``/``n_twist``)."""
 
     _fields_ = [
         ("h", Header),
@@ -258,6 +260,14 @@ class BeamInput(ctypes.Structure):
         # v1.1: 0 = root_velocity only sets v0 (vd0 has no centripetal term),
         # nonzero = the full v1.0 rigid-body field (centripetal w x (w x r) included).
         ("root_velocity_sets_acceleration", ctypes.c_size_t),
+        # v1.2: reference twist distribution about the material 1-axis (the beam tangent).
+        # ``ref_twist_s`` holds ``n_twist`` parametric stations in [0, 1], ``ref_twist`` the twist
+        # angle in radians at each station (piecewise linear in between).  The facade validates the
+        # stations at finalize; ``n_twist == 0`` means no reference twist.  The arrays are copied
+        # by ``gebt_model_add_beam``; both pointers must be NULL when ``n_twist == 0``.
+        ("ref_twist_s", ctypes.POINTER(ctypes.c_double)),
+        ("ref_twist", ctypes.POINTER(ctypes.c_double)),
+        ("n_twist", ctypes.c_size_t),
     ]
 
 
@@ -296,9 +306,10 @@ class StepResult(ctypes.Structure):
 class Constraint(ctypes.Structure):
     """One constraint. 160 B.
 
-    ``kind``: 0 Fixed, 1 Prescribed, 2 RigidJoint, 3 RevoluteJoint, 4 RotationControl (v1.1).
-    ``control`` (v1.1, @152) is the RotationControl's commanded relative angle in radians; it is
-    ignored for the other kinds.
+    ``kind``: 0 Fixed, 1 Prescribed, 2 RigidJoint, 3 RevoluteJoint, 4 RotationControl (v1.1),
+    5 SphericalJoint, 6 RevoluteJointTorque (v1.2; the layout did not change).
+    ``control`` (@152) is the RotationControl's commanded relative angle in radians or the
+    RevoluteJointTorque's applied torque in N m; it is ignored for the other kinds.
     """
 
     _fields_ = [
@@ -364,7 +375,7 @@ def _require_offset(ctype, field: str, expected: int) -> None:
 
 
 def _check_layout() -> None:
-    """Pin the frozen ABI v1.1 layout at import time (no library needed)."""
+    """Pin the frozen ABI v1.2 layout at import time (no library needed)."""
     for ctype, expected in (
         (Header, 16),
         (Vec3, 24),
@@ -375,7 +386,7 @@ def _check_layout() -> None:
         (NodeData, 264),
         (NodeLoads, 48),
         (Section, 600),
-        (BeamInput, 360),
+        (BeamInput, 384),
         (Params, 96),
         (StepResult, 80),
         (Constraint, 160),
@@ -407,6 +418,9 @@ def _check_layout() -> None:
         (BeamInput, "ref_s", 312),
         (BeamInput, "sections", 336),
         (BeamInput, "root_velocity_sets_acceleration", 352),
+        (BeamInput, "ref_twist_s", 360),
+        (BeamInput, "ref_twist", 368),
+        (BeamInput, "n_twist", 376),
         (Params, "dynamic", 16),
         (Params, "dt", 24),
         (Params, "gravity", 72),
@@ -600,12 +614,27 @@ def _bind(lib) -> None:
     lib.gebt_system_clear_loads.restype = status
     lib.gebt_system_get_node_states.argtypes = [void_p, node_data_p, size_t, size_t, size_t]
     lib.gebt_system_get_node_states.restype = status
+    lib.gebt_system_set_node_velocity.argtypes = [void_p, size_t, double_p]
+    lib.gebt_system_set_node_velocity.restype = status
+    lib.gebt_system_set_node_acceleration.argtypes = [void_p, size_t, double_p]
+    lib.gebt_system_set_node_acceleration.restype = status
     lib.gebt_system_set_prescribed.argtypes = [void_p, size_t, pose_p]
     lib.gebt_system_set_prescribed.restype = status
     lib.gebt_system_set_constraint_control.argtypes = [void_p, size_t, ctypes.c_double]
     lib.gebt_system_set_constraint_control.restype = status
     lib.gebt_system_get_constraint_loads.argtypes = [void_p, double_p, size_t, size_t_p]
     lib.gebt_system_get_constraint_loads.restype = status
+    lib.gebt_system_matrix_dimension.argtypes = [void_p]
+    lib.gebt_system_matrix_dimension.restype = size_t
+    lib.gebt_system_copy_structural_matrices.argtypes = [
+        void_p,
+        double_p,
+        double_p,
+        double_p,
+        size_t,
+        size_t_p,
+    ]
+    lib.gebt_system_copy_structural_matrices.restype = status
     lib.gebt_system_save.argtypes = [void_p]
     lib.gebt_system_save.restype = status
     lib.gebt_system_restore.argtypes = [void_p]
@@ -680,7 +709,7 @@ def loaded_library_path():
 
 
 def abi_version() -> int:
-    """Return the C ABI version reported by the loaded library (``0x00010001`` for v1.1)."""
+    """Return the C ABI version reported by the loaded library (``0x00010002`` for v1.2)."""
     return int(_lib().gebt_abi_version())
 
 

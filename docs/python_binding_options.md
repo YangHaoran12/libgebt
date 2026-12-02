@@ -15,6 +15,21 @@
 > 跨语言逐位一致（`0.0`）。详见 `bindings/python/README.md` 的 "ABI v1.1 additions" 一节与
 > `bindings/python/tests/PARITY.md`。
 
+> **修订（2026-12-02，Python 包 ABI v1.2）**：Python 侧已同步到 C ABI **v1.2**
+> （`GEBT_ABI_VERSION == 0x00010002`）。新增 `Model.add_beam(twist=[(s, angle), ...])`（参考扭转
+> 数组，作用在截面矩阵上）、`gebt.SphericalJoint`（kind 5，3 行）、
+> `gebt.RevoluteJointTorque`（kind 6，5 行 + 扭矩，运行期用 `System.set_constraint_control` 改）、
+> `System.num_system_dofs` 与 `System.structural_matrices()`（稠密 n×n 行主序 M/K/C，
+> n = 6×节点数，不含约束块、不消元）、`System.set_node_velocity`/`set_node_acceleration`（写当前
+> State），`Simulation` 全量转发；`_capi.py` 断言 384 B `BeamInput`（`ref_twist_s`@360 /
+> `ref_twist`@368 / `n_twist`@376）与 kind 5/6。**镜像/parity 已同步完成**（见下方
+> "测试状态（2026-12-02，ABI v1.2 镜像/parity 同步后）"）：pytest 为 **114 passed / 1 skipped**，
+> 13 个 golden 严格复现，22 个 parity 算例中 21 个逐位一致、`xval_beam_damping` 差 1.6e-15；唯一
+> skip 是 `xval_iea15mw`，原因是离散化缺口（dump 里只有 50 个已扭转的 refined 截面，没有
+> 26 个未扭转 user 截面与扭转分布，高层 `add_beam` 无法重建同一离散模型）。详见
+> `bindings/python/README.md` 的 "ABI v1.2 additions" 一节与
+> `bindings/python/tests/PARITY.md`。
+
 **事实基线（2026-11-30 实测）：`bindings/python/gebt.py` 38 行，只有 `CDLL` 查找器（`GEBT_LIB` → `build/libgebt.so` → `find_library("gebt")`，`gebt.py:14-27`），无 C 符号可用；`include/gebt/api/*` 共 1274 行、零实现（`nm -D libgebt.so` 中 `gebt::api` 符号数为 0）；`CMakeLists.txt` 有 `BUILD_SHARED_LIBS`（L16）但**无任何 `install()` 规则**，`project()` 无 `VERSION`（L2），生成的 SONAME 为无版本 `libgebt.so`，并有 81 个 `gebt::` C++ 符号与 Eigen 模板外泄；14 个 `xval/golden/*.tsv` 与 14 个 `tests/xval_*.cpp` 一一对应。
 
 ## 结论
@@ -98,7 +113,9 @@ model.add_beam(
 )
 model.add_constraint(gebt.RevoluteJoint(node_a=5, node_b=6, axis=(0, 0, 1)))
 # also: gebt.Fixed(node), gebt.Prescribed(node, u=(3,), q=(4,) wxyz), gebt.RigidJoint(a, b),
-#       gebt.RotationControl(a, b, axis=(0, 0, 1), control=0.0)   # ABI v1.1, kind 4
+#       gebt.RotationControl(a, b, axis=(0, 0, 1), control=0.0)      # ABI v1.1, kind 4
+#       gebt.SphericalJoint(a, b)                                     # ABI v1.2, kind 5
+#       gebt.RevoluteJointTorque(a, b, axis=(0, 0, 1), torque=0.0)    # ABI v1.2, kind 6
 model.finalize()
 
 sim = model.system()                     # many systems per model; model frozen but reusable
@@ -134,6 +151,37 @@ for step in range(1, 11):
 model.add_beam(..., root_velocity=[0, 0, 0, 0, 0, 2.0], root_velocity_sets_acceleration=False)
 ```
 
+ABI v1.2 追加（同样只加不改；`add_beam` 不带 `twist=` 时数值与 v1.1 完全一致）：
+
+```python
+# 参考扭转：站位 s∈[0,1]、角度 rad，绕材料 1 轴（梁切向）；库把每个积分截面矩阵旋转 RCR^T，
+# 不写进节点参考姿态。站位越界/非严格递增由 finalize() 报 -1（GebtInvalidArgumentError）。
+model.add_beam(..., twist=[(0.0, np.pi / 2), (1.0, np.pi / 2)])   # 全梁 90°
+
+# 球铰（kind 5）：3 行，只约束位置；node_a=base、node_b=target，axis/offset/prescribed_* 全部忽略
+model.add_constraint(gebt.Fixed(0))
+model.add_constraint(gebt.SphericalJoint(0, 1))                    # num_constraint_rows += 3
+
+# 铰 + 扭矩（kind 6）：5 行；torque 是描述符初值，运行期用 set_constraint_control 改
+# （外部输入，save/restore 不回滚）；plain RevoluteJoint（kind 3）仍被拒绝（-2 -> GebtRangeError）
+jid = model.add_constraint(gebt.RevoluteJointTorque(0, 1, axis=(0, 0, 1), torque=25.0))
+model.finalize(); sim = model.system()
+for step in range(1, 6):
+    sim.set_constraint_control(jid, 40.0 * step)                   # N·m
+    sim.step()
+
+# 结构矩阵：n = num_system_dofs = 6×节点数；返回 (M, K, C)，每个 n×n 行主序 float64；
+# 不含约束块、不消元，K 是当前状态的切线；capacity_each = n*n 由包装层内部处理。
+mass, stiffness, damping = sim.structural_matrices()
+evals, evecs = np.linalg.eigh(stiffness, mass)                     # K v = lambda M v
+
+# 节点初速/加速度：写当前 State（首步前设置自定义初值），越界 node -> -2（IndexError）
+mode = evecs[:, 0] * 1e-3
+for node in range(sim.num_nodes):
+    sim.set_node_velocity(node, mode[6*node:6*node+6])
+    sim.set_node_acceleration(node, np.zeros(6))
+```
+
 **实现状态（2026-12-02，ABI v1.1）**：已在 `bindings/python/gebt/` 实现（`__init__.py` 公开 API、
 `_capi.py` ctypes 结构/加载/异常、`_model.py` Model/System/Simulation），并同步到 C ABI v1.1：
 `_capi.py` 断言 360 B `BeamInput`（`root_velocity_sets_acceleration` @352）、160 B
@@ -142,6 +190,16 @@ model.add_beam(..., root_velocity=[0, 0, 0, 0, 0, 2.0], root_velocity_sets_accel
 `gebt_system_set_constraint_control`；`_model.py` 提供 `Model.add_node`/`add_mass_element`/
 `add_spring_element`、`gebt.RotationControl`、`System.set_constraint_control` 与
 `add_beam(root_velocity_sets_acceleration=True)`。
+
+**实现状态（2026-12-02，ABI v1.2）**：`bindings/python/gebt/` 已同步到 C ABI v1.2：`_capi.py`
+版本号 `0x00010002`，断言 384 B `BeamInput`（`ref_twist_s`@360、`ref_twist`@368、`n_twist`@376）
+与 160 B `Constraint`（kind 0..6），绑定 `gebt_system_matrix_dimension` /
+`gebt_system_copy_structural_matrices` / `gebt_system_set_node_velocity` /
+`gebt_system_set_node_acceleration`；`_model.py` 提供 `Model.add_beam(twist=...)`、
+`gebt.SphericalJoint`、`gebt.RevoluteJointTorque`、`System.num_system_dofs`、
+`System.structural_matrices()`（内部做两段式维度查询，容量 `n*n`）、
+`System.set_node_velocity`/`set_node_acceleration`（`set_constraint_control` 放行 kind 4/6），
+`Simulation` 全部转发；`__init__.py` 导出新类并把 `__version__` 升到 `"1.2"`。
 
 **测试状态（2026-12-02，ABI v1.1 镜像/parity 更新后）**：`pytest bindings/python/tests` 全绿
 **92 passed / 5 skipped**。9 条 `xval/*.tsv` 轨迹（`test_mirror_dynamic.py` 的
@@ -153,9 +211,30 @@ model.add_beam(..., root_velocity=[0, 0, 0, 0, 0, 2.0], root_velocity_sets_accel
 `root_velocity_sets_acceleration=False` 能精确表达 C++ fixture 的"只给速度"初值而恢复严格比对
 （2.6e-15 / 1.5e-15）。跨语言 parity `test_parity.py` 覆盖 18 个静态/动态算例，经
 `build/gebt_state_dump`（C++ `gebt::api` 门面）对比，本 checkout 每个分量差均为 **0.0**
-（`bindings/python/tests/PARITY.md`）。剩余 5 个 skip 是能力真缺口（关节力矩、3 行球铰、
-系统矩阵导出、twist 数组），逐条写在 `mirror_dynamic.SKIPPED` 里。布局与状态码的权威定义仍是
+（`bindings/python/tests/PARITY.md`）。（当时）剩余 5 个 skip 是能力真缺口（关节力矩、
+3 行球铰、系统矩阵导出、twist 数组），逐条写在 `mirror_dynamic.SKIPPED` 里；v1.2 镜像同步后
+只剩 `xval_iea15mw` 一个离散化缺口，见下一段。布局与状态码的权威定义仍是
 `include/gebt/gebt_c.h`；使用/安装说明见 `bindings/python/README.md`。
+
+**测试状态（2026-12-02，ABI v1.2 镜像/parity 同步后）**：`pytest bindings/python/tests` 全绿
+**114 passed / 1 skipped**。13 条 `xval/*.tsv` 轨迹按 golden 自带判据 `|Δ| ≤ atol + rtol|g|`
+逐步严格复现：既有 9 条（`dynamic_composite`、`rotating_beam_step_convergence`、
+`rotating_beam_massless`、`rotating_beam_rotation_control`、`rotating_beam_compound_rotation`、
+`mass_external_force`、`precession`、`spring_mass`、`rotating_beam_revolute_joint`），加上本轮
+用 v1.2 能力接入的 4 条——`xval_heavy_top`（球铰 + 质量元 + 重力，2.5e-13）、
+`xval_heavy_top_regression`（1.6e-14）、`xval_generator_torque`（关节扭矩，5.5e-14，行里还含
+方位节点速度与关节 output 的复算值）、`xval_beam_damping`（`structural_matrices()` 求广义特征
+问题 → 首阶模态作初速，1.4e-15；模态与 golden 的 `# vector initial_velocity` 差 1.4e-14，
+ω 相对 1.5e-13，对数衰减率/频率断言 4e-4 / 1e-6 均满足）。跨语言 parity `test_parity.py` 覆盖
+**22** 个静态/动态算例，经 `build/gebt_state_dump`（C++ `gebt::api` 门面）对比，21 个逐位一致
+（**0.0**），`xval_beam_damping` 差 **1.6e-15**（numpy Cholesky 约化 `eigh` 与 C++
+`GeneralizedEigenSolver` 的特征向量只到舍入误差一致）。唯一 skip 是 `xval_iea15mw`：dump 里是
+26 个 user 截面经分段 2 点 Gauss-Legendre 生成的 50 个**已扭转 refined** 截面 + 50 个求积点，
+没有 26 个未扭转 user 截面、也没有参考扭转分布（节点 q0 只含切向转角、扭转分量恒为 0），
+高层 `add_beam` 只能从 user 截面 + twist 推导自己的分段细化（50 个 user 截面 → 98 个点），
+实测与 golden 最差 \|Δ\| = 2.2e-1（判据 1e-9/1e-6 的 1.6e6 倍），属离散化缺口而非容差问题；
+逐条原因写在 `mirror_dynamic.SKIPPED` 里。布局与状态码的权威定义仍是 `include/gebt/gebt_c.h`；
+使用/安装说明见 `bindings/python/README.md`。`ctest` 保持 **40/40**。
 
 ## ctypes 实现细节（错误/内存/生命周期）
 
@@ -174,7 +253,7 @@ model.add_beam(..., root_velocity=[0, 0, 0, 0, 0, 2.0], root_velocity_sets_accel
 - **查找顺序**：`GEBT_LIB` → 包内 `_libs/`（相对 `__file__`）→ `<repo>/build/libgebt.so`（开发树）→ `find_library("gebt")` → 找不到时 `ImportError` 并提示构建命令与 `GEBT_LIB`；加载后立刻校验 `gebt_abi_version()`（`restype = ctypes.c_size_t`）的 major 与 Python 侧期望一致（开发树里的旧 `.so` 是最常见的误加载源）。
 - **CI**：Linux GitHub Actions：Release shared 构建 + `ctest`（现有 14 xval 是正确性 gate）→ `cmake --install /tmp/gebt` → **从 install 前缀（而非 build 树）**跑 `pytest` → `pip wheel` 后在干净 venv 安装再跑一遍；macOS arm64 一条；Windows MSVC 可选（C ABI 只用 `stddef.h`/显式 cdecl 即可支持，需 64 位工具链）；导出符号检查；可选 Julia job 用 `ccall((:gebt_abi_version, lib), Csize_t, ())` 证明 ABI 可移植。
 - **pytest 三层**：①契约层（loader 查找顺序、ABI 版本拒绝、状态码→异常类、closed/double-close、`with`）；②数值层（Python 驱动 case，与 `xval/golden/*.tsv` 比对，解析规则同 `xval/golden.hpp`：`#` 元数据顺序无关、`# tol`/`# columns`/`# step_gap`/`# vector`，行数/列数严格对齐且步号按 `step_gap` 递增，四元数按 `q ~ -q` 归一，判据 `|Δ| ≤ atol + rtol|g|`）；③生命周期/性能层（1e4 步 RSS 不增、单次调用 <5 µs、总开销占墙钟 <5%）。
-- **防漂移**：不为 14 个 case 各写第三份工况定义（现状已是 kynema 生成器与 `tests/xval_*.cpp` 各一份，见 `xval/README.md`）；Python 镜像一律照抄 C++ 测试的构造并复用同一批 golden。v1.1 后 Python 已严格覆盖 9 个 golden（含此前 skip 的两个旋转梁用例），跨语言 parity 覆盖 18 个静态/动态算例且本 checkout 逐位一致（`0.0`）；剩余 5 个（`xval_generator_torque`、`xval_heavy_top(_regression)`、`xval_beam_damping`、`xval_iea15mw`）仍只由 ctest 门禁，原因记录在 `mirror_dynamic.SKIPPED`。中期把工况参数抽到 `xval/cases/*.tsv` 由 C++/Python 共读，可把最后 5 个也纳入 Python 侧。
+- **防漂移**：不为 14 个 case 各写第三份工况定义（现状已是 kynema 生成器与 `tests/xval_*.cpp` 各一份，见 `xval/README.md`）；Python 镜像一律照抄 C++ 测试的构造并复用同一批 golden。v1.2 镜像同步后 Python 严格覆盖 **13** 个 golden（含此前 skip 的两个旋转梁用例与 v1.2 新增的四个），跨语言 parity 覆盖 **22** 个静态/动态算例：21 个逐位一致（`0.0`），`xval_beam_damping` 差 1.6e-15（两套特征解）。只剩 `xval_iea15mw` 仍只由 ctest 门禁，原因是离散化缺口（dump 只有已扭转的 refined 截面，缺 user 截面 + 扭转分布），不是 v1.2 能力缺口；原因文本记录在 `mirror_dynamic.SKIPPED`。中期把工况参数抽到 `xval/cases/*.tsv` 由 C++/Python 共读，可把最后一个也纳入 Python 侧。
 
 ## 与 kynema-fmb 的偏移
 
@@ -187,7 +266,7 @@ model.add_beam(..., root_velocity=[0, 0, 0, 0, 0, 2.0], root_velocity_sets_accel
 ## 验收清单
 
 1. `gebt_c.h` 以 `gcc -std=c99 -fsyntax-only` 通过，无 C++/Eigen/异常类型；所有入口 `extern "C"` + `GEBT_API` + 内部 `catch(...)`。
-2. `gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（v1.1：0x00010001，`size_t`）；加载器拒绝 major 不匹配的 `.so`；`GEBT_LIB` 指向不存在路径时报错含构建命令。
+2. `gebt_abi_version()` 返回 `GEBT_ABI_VERSION`（v1.2：0x00010002，`size_t`）；加载器拒绝 major 不匹配的 `.so`；`GEBT_LIB` 指向不存在路径时报错含构建命令。
 3. `nm -D --defined-only libgebt.so` 只多出 `gebt_*` 导出，无新增 `gebt::` C++ 符号。
 4. `cmake --install build --prefix /tmp/gebt` 产出 `lib/libgebt.so.0.1.0`+`.so.0`+`.so`、`include/gebt/gebt_c.h`、`lib/cmake/gebt/*.cmake`；从该前缀（非 build 树）`import gebt` 成功。
 5. `pip wheel .` 得到 `py3-none-linux_x86_64`（`auditwheel repair` 后为 `py3-none-manylinux_2_28_x86_64`），内含 `gebt/_libs/libgebt.so.0`，不是 `none-any`；干净 venv 安装后 `pytest` 全绿。

@@ -9,8 +9,13 @@ allows, so a regression is still caught but nothing is invented.
 Every ``xval_*`` golden case is compared strictly, with the criterion recorded in the golden's
 own header (``# tol: rtol=... atol=...``); the cases that used to be skips now pass because ABI
 v1.1 added standalone nodes, mass/spring elements, ``RotationControl`` and the velocity-only root
-initial state (``add_beam(root_velocity_sets_acceleration=False)``).  Whatever remains impossible
-is listed in ``mirror_dynamic.SKIPPED`` with the missing capability.
+initial state (``add_beam(root_velocity_sets_acceleration=False)``), and ABI v1.2 added the
+``SphericalJoint`` (``xval_heavy_top``/``xval_heavy_top_regression``), the applied joint torque
+(``xval_generator_torque``), the structural matrix export and the per-node initial velocity
+(``xval_beam_damping``) and the reference twist.  Whatever is still impossible is listed in
+``mirror_dynamic.SKIPPED`` with the missing capability; only ``xval_iea15mw`` remains, and its
+reason is a discretisation gap (refined sections + a twist distribution that the dump does not
+carry), not a missing constraint kind.
 
 Run alone with::
 
@@ -36,10 +41,15 @@ from mirror_dynamic import (
     SPRING_PERIOD,
     TIME_STEP,
     TWO_BEAM_EXPECTED,
+    beam_damping_eigenvector,
+    beam_damping_trajectory,
     bearing_chain_results,
     check_golden,
     compound_rotation_trajectory,
     dynamic_composite_trajectory,
+    generator_torque_trajectory,
+    heavy_top_regression_trajectory,
+    heavy_top_trajectory,
     hub_multi_blade_results,
     load_golden,
     mass_force_trajectory,
@@ -66,6 +76,10 @@ EXPECTED_CASE_NODES = {
     "xval_precession": 1,        # one standalone rigid body
     "xval_spring_mass": 2,       # fixed node, then the point mass
     "xval_revolute_joint": 8,    # six beam nodes, hub, ground (golden column layout)
+    "xval_heavy_top": 2,         # spinning body, then the fixed ground node
+    "xval_heavy_top_regression": 2,  # same model, fast variant
+    "xval_generator_torque": 9,  # six beam nodes, shaft, azimuth, hub (golden column layout)
+    "xval_beam_damping": 5,      # clamped 5-node beam
     "two_beam_joint": 14,        # 7 + 7
     "bearing_chain": 9,          # base, hinge, seven beam nodes
     "hub_multi_blade": 29,       # hub, then four blades of seven nodes
@@ -432,6 +446,192 @@ def test_xval_revolute_joint_zero_axis_falls_back_to_the_offset():
           f"ground fixed worst |d| = {worst_ground:.3e}")
     assert worst_hub <= 1e-8
     assert worst_ground <= 1e-12
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_heavy_top / xval_heavy_top_regression -- tests/xval_heavy_top.cpp,
+# tests/xval_heavy_top_regression.cpp, tests/heavy_top_case.hpp: rigid body on a spherical joint
+# under gravity.  Golden columns are the body node's [u, r]; the mirror's CaseRun also carries
+# the fixed ground node (row 1).
+# ---------------------------------------------------------------------------------------------
+def test_xval_heavy_top_matches_golden():
+    rows, run = heavy_top_trajectory()
+    assert run.steps == 10000
+    assert len(rows) == len(load_golden("heavy_top").steps) == 100
+    measurement = _golden_measurement("xval_heavy_top", "heavy_top", rows)
+    # Measure of record: worst |d| = 2.52e-13 against the golden's atol = 1e-9 / rtol = 5e-7.
+    assert measurement.worst_abs <= 1e-11
+    assert measurement.worst_ratio < 1.0
+
+
+def test_xval_heavy_top_spherical_joint_keeps_the_body_on_the_sphere():
+    """The 3-row spherical joint holds the body at the reference offset |X0| = 1 from ground."""
+    rows, run = heavy_top_trajectory()
+    assert run.n_nodes == 2 and run.states.shape == (2, 7)
+    # Ground node: fixed at the origin with the identity rotation for the whole run.
+    np.testing.assert_allclose(run.states[1], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], atol=1e-14)
+    worst_radius = 0.0
+    worst_quaternion = 0.0
+    for row in rows:
+        position = np.asarray(row[0:3], dtype=np.float64) + np.array([0.0, 1.0, 0.0])
+        worst_radius = max(worst_radius, abs(float(np.linalg.norm(position)) - 1.0))
+        worst_quaternion = max(
+            worst_quaternion, abs(float(np.linalg.norm(np.asarray(row[3:7]))) - 1.0)
+        )
+    print(
+        f"\nheavy_top: |x| - 1 worst = {worst_radius:.3e}, "
+        f"|q| - 1 worst = {worst_quaternion:.3e}"
+    )
+    assert worst_radius <= 1e-10
+    assert worst_quaternion <= 1e-12
+    # Gravity + the joint actually move it: after 2 s the body has fallen well below y = 1.
+    assert float(rows[-1][1]) < 0.9
+
+
+def test_xval_heavy_top_regression_matches_golden():
+    rows, run = heavy_top_regression_trajectory()
+    assert run.steps == 400
+    assert len(rows) == len(load_golden("heavy_top_regression").steps) == 40
+    measurement = _golden_measurement(
+        "xval_heavy_top_regression", "heavy_top_regression", rows
+    )
+    # Measure of record: worst |d| = 1.58e-14 against the golden's atol = 1e-10 / rtol = 1e-6.
+    assert measurement.worst_abs <= 1e-12
+    assert measurement.worst_ratio < 1.0
+    # Same model as heavy_top: the body stays on the sphere and the ground node is inert.
+    np.testing.assert_allclose(run.states[1], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], atol=1e-14)
+    for row in rows:
+        position = np.asarray(row[0:3], dtype=np.float64) + np.array([0.0, 1.0, 0.0])
+        assert abs(float(np.linalg.norm(position)) - 1.0) <= 1e-10
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_generator_torque -- tests/xval_generator_torque.cpp: fixed shaft -> RevoluteJointTorque
+# (axis z, 100 N m) -> azimuth -> hub (0, 0, 1) -> beam root.  Golden has 72 columns: 9 nodes of
+# [u, r], then the azimuth velocity, then the revolute joint output.
+# ---------------------------------------------------------------------------------------------
+def test_xval_generator_torque_matches_golden():
+    rows, run = generator_torque_trajectory()
+    assert run.steps == len(rows) == 10
+    golden = load_golden("rotating_beam_generator_torque")
+    assert len(golden.columns) == 72
+    measurement = _golden_measurement(
+        "xval_generator_torque", "rotating_beam_generator_torque", rows
+    )
+    # Measure of record: worst |d| = 5.49e-14 (golden atol = 1e-10 / rtol = 1e-8).  The last
+    # three columns are the joint output reconstructed from the converged node state.
+    assert measurement.worst_abs <= 1e-12
+    assert measurement.worst_ratio < 1.0
+
+
+def test_xval_generator_torque_drives_the_azimuth_about_z():
+    """+100 N m about +z spins the massless train up; the joint output reports that motion."""
+    rows, run = generator_torque_trajectory()
+    assert run.n_nodes == 9
+    shaft, azimuth, hub = run.states[6], run.states[7], run.states[8]
+    # The shaft is clamped: no motion at all, and the azimuth node sits on it (no translation).
+    np.testing.assert_allclose(shaft, [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], atol=1e-14)
+    np.testing.assert_allclose(azimuth[0:3], 0.0, atol=1e-12)
+    previous_angle = 0.0
+    for row in rows:
+        row = np.asarray(row, dtype=np.float64)
+        azimuth_quaternion = row[7 * 7 + 3:7 * 7 + 7]  # node index 7 = azimuth
+        # A rotation about +z: the vector part only has a z component.
+        np.testing.assert_allclose(azimuth_quaternion[[1, 2]], 0.0, atol=1e-12)
+        angle = 2.0 * float(np.arctan2(azimuth_quaternion[3], azimuth_quaternion[0]))
+        # The sign is the golden's (a +100 N m torque about +z spins the train towards -z here);
+        # what matters is that the constant torque keeps accelerating it.
+        assert angle < 0.0 and abs(angle) > abs(previous_angle)
+        previous_angle = angle
+        # Joint output: [rotation about the axis, angular velocity, angular acceleration].
+        output = row[-3:]
+        velocity = row[-9:-3]
+        np.testing.assert_allclose(output[0], angle, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(output[1], velocity[5], rtol=0.0, atol=1e-12)
+        # The train keeps turning the same way; the angular acceleration is the beam's elastic
+        # feedback and does change sign between steps, so only finiteness is asserted there.
+        assert output[1] < 0.0
+        assert np.isfinite(output[2])
+    # The train really moves: the azimuth rotated by more than a milliradian in 0.1 s.
+    assert abs(previous_angle) > 1e-4
+    # The hub sits on the rotation axis (0, 0, 1), so its displacement stays negligible.
+    assert float(np.max(np.abs(hub[0:3]))) <= 1e-3
+
+
+# ---------------------------------------------------------------------------------------------
+# xval_beam_damping -- tests/xval_beam_damping.cpp: clamped composite beam with stiffness-
+# proportional damping.  The initial velocity is the first eigenvector of K v = lambda M v
+# computed from System.structural_matrices(); the golden also carries that vector, the eigenpair
+# and the step size as "# vector" metadata.
+# ---------------------------------------------------------------------------------------------
+def test_xval_beam_damping_matches_golden():
+    rows, run = beam_damping_trajectory()
+    assert run.steps == len(rows) == 384
+    measurement = _golden_measurement("xval_beam_damping", "beam_damping", rows)
+    # Measure of record: worst |d| = 1.40e-15 (golden atol = 1e-10 / rtol = 1e-6).
+    assert measurement.worst_abs <= 1e-12
+    assert measurement.worst_ratio < 1.0
+    # The CaseRun keeps the whole beam: five nodes, the clamped root included.
+    assert run.states.shape == (5, 7)
+    np.testing.assert_allclose(run.states[0], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], atol=1e-14)
+
+
+def test_xval_beam_damping_eigen_analysis_matches_the_golden():
+    """The exported matrices must reproduce kynema's eigenpair, its mode shape and its step size."""
+    analysis = beam_damping_eigenvector()
+    golden = load_golden("beam_damping")
+    reference_omega, reference_zeta = (float(value) for value in golden.vectors["eigen"])
+    reference_step_size = float(golden.vectors["step_size"][0])
+    reference_velocity = np.asarray(golden.vectors["initial_velocity"], dtype=np.float64)
+    print(
+        f"\nbeam_damping eigen: omega={analysis['omega']:.12f} (golden {reference_omega:.12f}, "
+        f"rel {abs(analysis['omega'] - reference_omega) / reference_omega:.2e}), "
+        f"zeta={analysis['zeta']:.12e} (golden {reference_zeta:.12e}), "
+        f"dt={analysis['dt']:.17g} "
+        f"(rel {abs(analysis['dt'] - reference_step_size) / reference_step_size:.2e})"
+    )
+    # The C++ test fails the case when the port's eigenvector differs from kynema's by > 1e-8.
+    assert analysis["velocity_error"] <= 1e-8
+    assert len(analysis["mode"]) == len(reference_velocity) == 24
+    # Eigenpair and step size: same selection (smallest eigenvalue) and same damping formula.
+    assert analysis["omega"] == pytest.approx(reference_omega, rel=1e-9)
+    assert analysis["zeta"] == pytest.approx(reference_zeta, rel=1e-9)
+    assert analysis["dt"] == pytest.approx(reference_step_size, rel=1e-12)
+    # The scaled mode puts 1e-3 * omega on the dominant tip dof (uz, direction 2 here).
+    assert analysis["direction"] == 2
+    assert analysis["mode"][-6 + analysis["direction"]] == pytest.approx(
+        1e-3 * analysis["omega"], rel=1e-12
+    )
+
+
+def test_xval_beam_damping_log_decrement_and_frequency():
+    """The upstream physics assertions on the trajectory (tolerances 4e-4 / 1e-6)."""
+    rows, run = beam_damping_trajectory()
+    analysis = beam_damping_eigenvector()
+    omega, zeta = analysis["omega"], analysis["zeta"]
+    history = [(step, float(np.asarray(row)[0])) for step, row in enumerate(rows, start=1)]
+    peaks = [
+        history[i]
+        for i in range(1, len(history) - 1)
+        if history[i][1] > 0.0
+        and history[i][1] > history[i - 1][1]
+        and history[i][1] > history[i + 1][1]
+    ]
+    assert len(peaks) == 2  # 1.5 periods -> exactly two positive peaks
+    delta = np.log(peaks[0][1] / peaks[1][1])
+    zeta_numeric = delta / np.sqrt(4.0 * np.pi * np.pi + delta * delta)
+    omega_numeric = (
+        2.0 * np.pi / ((peaks[1][0] - peaks[0][0]) * run.dt)
+    ) / np.sqrt(1.0 - zeta_numeric * zeta_numeric)
+    relative_zeta = abs(zeta_numeric - zeta) / zeta
+    relative_omega = abs(omega_numeric - omega) / omega
+    print(
+        f"\nbeam_damping peaks: zeta_num={zeta_numeric:.6e} zeta_eig={zeta:.6e} "
+        f"(rel {relative_zeta:.2e}, tol 4e-4); omega_num={omega_numeric:.9f} "
+        f"omega_eig={omega:.9f} (rel {relative_omega:.2e}, tol 1e-6)"
+    )
+    assert relative_zeta <= 4e-4
+    assert relative_omega <= 1e-6
 
 
 # ---------------------------------------------------------------------------------------------

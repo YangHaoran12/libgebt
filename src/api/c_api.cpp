@@ -1,11 +1,22 @@
-// C ABI v1.1: the thin, exception-free shell over the C++ facade in the <gebt/api> headers.
+// C ABI v1.2: the thin, exception-free shell over the C++ facade in the <gebt/api> headers.
 //
-// v1.1 adds the facade capabilities that landed after v1.0: standalone nodes (model_add_node,
-// which consumes the previously unused gebt_node_input), point masses and springs
-// (add_mass_element / add_spring_element), the RotationControl constraint kind (4, with its
-// initial `control` field and the run-time setter gebt_system_set_constraint_control) and the
-// initial-condition flag gebt_beam_input.root_velocity_sets_acceleration. Nothing that existed in
-// v1.0 changed meaning; only tail fields/structs/functions were appended.
+// v1.2 adds the facade capabilities that landed after v1.1, all purely additive:
+//   * the reference twist distribution (gebt_beam_input.ref_twist_s/ref_twist/n_twist, 360 -> 384
+//     B) -> BeamBuilder::AddRefAxisTwist (the facade rotates the section matrices itself);
+//   * the SphericalJoint (kind 5, 3 rows) and RevoluteJointTorque (kind 6, 5 rows + a torque read
+//     from `control`) constraint kinds -> ConstraintInput::SphericalJoint / RevoluteJointTorque,
+//     with kind 6 added to the set gebt_system_set_constraint_control accepts;
+//   * dense structural matrix export: gebt_system_matrix_dimension and
+//     gebt_system_copy_structural_matrices -> BeamInterface::GetMassMatrix/GetStiffnessMatrix/
+//     GetDampingMatrix (n_system_dofs square, row major, constraint block excluded);
+//   * per-node initial conditions: gebt_system_set_node_velocity / set_node_acceleration ->
+//     BeamInterface::SetNodeVelocity / SetNodeAcceleration.
+//
+// v1.1 added standalone nodes (model_add_node, which consumes the previously unused
+// gebt_node_input), point masses and springs (add_mass_element / add_spring_element), the
+// RotationControl constraint kind (4) and the initial-condition flag
+// gebt_beam_input.root_velocity_sets_acceleration. Nothing that existed in v1.0 or v1.1 changed
+// meaning; only tail fields/structs/functions were appended.
 //
 // DECISIONS IMPLEMENTED HERE (docs/abi_overview.md is the authority):
 //   * Two levels of handle. `gebt_model` owns the *definitions* (InterfaceBuilder input, i.e. the
@@ -36,9 +47,6 @@
 //     rather than invent an approximation it is left 0.
 //   * api::StepDiagnostics::solve_attempts is copied verbatim (it is observable and documented:
 //     1 for a dynamic step, the observable static-bisection count otherwise).
-//   * api::ConstraintInput has no twist field and v1's C beam descriptor has no twist arrays, so a
-//     reference twist distribution is not expressible through the C ABI (the facade does support
-//     it). All cross-validated v1 cases use zero twist, which is equivalent to no twist data.
 #include "gebt/gebt_c.h"
 
 #include <algorithm>
@@ -73,7 +81,7 @@ static_assert(sizeof(gebt_constraint) == 160, "gebt_constraint layout");
 static_assert(sizeof(gebt_mass_element) == 312, "gebt_mass_element layout");
 static_assert(sizeof(gebt_spring_element) == 48, "gebt_spring_element layout");
 static_assert(sizeof(gebt_params) == 96, "gebt_params layout");
-static_assert(sizeof(gebt_beam_input) == 360, "gebt_beam_input layout");
+static_assert(sizeof(gebt_beam_input) == 384, "gebt_beam_input layout");
 static_assert(sizeof(gebt_step_result) == 80, "gebt_step_result layout");
 static_assert(alignof(gebt_header) == 8, "gebt_header alignment");
 static_assert(alignof(gebt_vec3) == 8, "gebt_vec3 alignment");
@@ -104,6 +112,9 @@ static_assert(offsetof(gebt_beam_input, sections) == 336, "gebt_beam_input.secti
 static_assert(offsetof(gebt_beam_input, n_sections) == 344, "gebt_beam_input.n_sections offset");
 static_assert(offsetof(gebt_beam_input, root_velocity_sets_acceleration) == 352,
               "gebt_beam_input.root_velocity_sets_acceleration offset");
+static_assert(offsetof(gebt_beam_input, ref_twist_s) == 360, "gebt_beam_input.ref_twist_s offset");
+static_assert(offsetof(gebt_beam_input, ref_twist) == 368, "gebt_beam_input.ref_twist offset");
+static_assert(offsetof(gebt_beam_input, n_twist) == 376, "gebt_beam_input.n_twist offset");
 static_assert(offsetof(gebt_params, dynamic) == 16, "gebt_params.dynamic offset");
 static_assert(offsetof(gebt_params, max_iter) == 56, "gebt_params.max_iter offset");
 static_assert(offsetof(gebt_params, gravity) == 72, "gebt_params.gravity offset");
@@ -272,7 +283,7 @@ void RequireHeader(const gebt_header& header, std::size_t required_size, const c
     if (header.struct_size < required_size) {
         char text[192];
         std::snprintf(text, sizeof text,
-                      "%s: struct_size is smaller than the version-1.1 layout (%zu < %zu)", what,
+                      "%s: struct_size is smaller than the version-1.2 layout (%zu < %zu)", what,
                       header.struct_size, required_size);
         throw std::invalid_argument(text);
     }
@@ -329,6 +340,15 @@ void ApplyBeamInput(gebt::api::BeamBuilder& beam, const gebt_beam_input& desc) {
     }
     if (desc.sections == nullptr) {
         throw std::invalid_argument("gebt_beam_input: sections is NULL");
+    }
+    // v1.2 reference twist: this layer only checks the pointers; the station values themselves are
+    // validated by the facade at Build()/finalize (monotonic, in [0, 1], first 0 last 1), exactly
+    // like the reference-axis keypoints above.
+    if (desc.n_twist > 0 && desc.ref_twist_s == nullptr) {
+        throw std::invalid_argument("gebt_beam_input: ref_twist_s is NULL with n_twist > 0");
+    }
+    if (desc.n_twist > 0 && desc.ref_twist == nullptr) {
+        throw std::invalid_argument("gebt_beam_input: ref_twist is NULL with n_twist > 0");
     }
     // Same rules the facade's ValidateBeamInput applies (src/api/internal.cpp:472-520), checked
     // here so a typo is reported by add_beam rather than at finalize.
@@ -390,19 +410,39 @@ void ApplyBeamInput(gebt::api::BeamBuilder& beam, const gebt_beam_input& desc) {
         const gebt_section& section = desc.sections[i];
         beam.AddSection(section.s, ToMatrix6(section.mass), ToMatrix6(section.stiffness));
     }
+    // v1.2: the facade keeps the twist list in call order and applies the rotation to the section
+    // matrices itself (the caller must NOT pre-rotate), so the two arrays map one-to-one.
+    for (std::size_t i = 0; i < desc.n_twist; ++i) {
+        beam.AddRefAxisTwist(desc.ref_twist_s[i], desc.ref_twist[i]);
+    }
 }
 
 ConstraintInput ToConstraintInput(const gebt_constraint& desc) {
-    if (desc.kind > 4u) {
+    if (desc.kind > 6u) {
         throw std::invalid_argument(
             "gebt_constraint: kind must be 0 (Fixed), 1 (Prescribed), 2 (RigidJoint), "
-            "3 (RevoluteJoint) or 4 (RotationControl)");
+            "3 (RevoluteJoint), 4 (RotationControl), 5 (SphericalJoint) or 6 "
+            "(RevoluteJointTorque)");
     }
-    // v1.1: kind 4 goes through the facade factory, which supplies the fields a RotationControl
-    // reads (kind/node_a/node_b/axis/control) and leaves derive_offset at its default true. The C
-    // descriptor's own offset policy is re-applied next, exactly as for the joint kinds.
+    // v1.1/v1.2: kinds 4..6 go through the facade factory, which supplies exactly the fields that
+    // kind reads (kind/node_a/node_b/axis/control) and leaves derive_offset at its default true.
+    // The C descriptor's own offset policy is re-applied next, exactly as for the joint kinds --
+    // EXCEPT for the SphericalJoint, whose core overload has no offset argument and always derives
+    // X0 (the facade ignores derive_offset/offset for it, matching the header's contract).
     if (desc.kind == 4u) {
         ConstraintInput constraint = ConstraintInput::RotationControl(
+            desc.node_a, desc.node_b, ToVector3(desc.axis), desc.control);
+        constraint.derive_offset = desc.derive_offset != 0u;
+        constraint.offset = ToVector3(desc.offset);
+        return constraint;
+    }
+    if (desc.kind == 5u) {
+        // axis/offset/prescribed_* are ignored by design; the factory leaves derive_offset true
+        // (what actually happens) and the facade derives X0 from the reference geometry.
+        return ConstraintInput::SphericalJoint(desc.node_a, desc.node_b);
+    }
+    if (desc.kind == 6u) {
+        ConstraintInput constraint = ConstraintInput::RevoluteJointTorque(
             desc.node_a, desc.node_b, ToVector3(desc.axis), desc.control);
         constraint.derive_offset = desc.derive_offset != 0u;
         constraint.offset = ToVector3(desc.offset);
@@ -866,6 +906,38 @@ extern "C" gebt_status gebt_system_clear_loads(gebt_system* system) {
     return Guard(system->err, [&] { system->beam.ClearLoads(); });
 }
 
+// v1.2: per-node initial conditions. These write the CURRENT solver state (State::v / State::vd
+// through BeamInterface::SetNodeVelocity / SetNodeAcceleration), not the model: nothing is
+// rebuilt, and SaveState()/RestoreState() capture the values like any other state component. An
+// out-of-range node is rejected by the facade with std::out_of_range, i.e. GEBT_OUT_OF_RANGE (-2).
+extern "C" gebt_status gebt_system_set_node_velocity(gebt_system* system, size_t node,
+                                                     const double v[6]) {
+    if (const auto status = CheckSystem(system, "gebt_system_set_node_velocity");
+        status != GEBT_OK) {
+        return status;
+    }
+    if (v == nullptr) {
+        return StoreError(system->err, GEBT_INVALID_ARGUMENT,
+                          "gebt_system_set_node_velocity: NULL v");
+    }
+    const Vector6 value = ToVector6(v);
+    return Guard(system->err, [&] { system->beam.SetNodeVelocity(node, value); });
+}
+
+extern "C" gebt_status gebt_system_set_node_acceleration(gebt_system* system, size_t node,
+                                                         const double vd[6]) {
+    if (const auto status = CheckSystem(system, "gebt_system_set_node_acceleration");
+        status != GEBT_OK) {
+        return status;
+    }
+    if (vd == nullptr) {
+        return StoreError(system->err, GEBT_INVALID_ARGUMENT,
+                          "gebt_system_set_node_acceleration: NULL vd");
+    }
+    const Vector6 value = ToVector6(vd);
+    return Guard(system->err, [&] { system->beam.SetNodeAcceleration(node, value); });
+}
+
 extern "C" gebt_status gebt_system_get_node_states(const gebt_system* system, gebt_node_data* out,
                                                    size_t first, size_t count,
                                                    size_t stride_bytes) {
@@ -979,6 +1051,72 @@ extern "C" gebt_status gebt_system_get_constraint_loads(const gebt_system* syste
                           "required number of doubles");
     }
     return GEBT_OK;
+}
+
+// v1.2: structural matrix export.
+//
+// The exported side length is the facade's n_system_dofs. Model::Finalize numbers one contiguous
+// six-dof block per node and every node carries all six dofs, so n_system_dofs == 6 * NumNodes()
+// (the identity interface.hpp documents for the DenseMatrix getters). It is computed directly --
+// a dimension query must stay O(1), not assemble three sparse matrices to return a scalar.
+extern "C" size_t gebt_system_matrix_dimension(const gebt_system* system) {
+    if (system == nullptr || system->magic != kSystemMagic) return 0u;
+    return 6u * system->beam.NumNodes();
+}
+
+extern "C" gebt_status gebt_system_copy_structural_matrices(gebt_system* system, double* mass,
+                                                            double* stiffness, double* damping,
+                                                            size_t capacity_each, size_t* n) {
+    if (const auto status = CheckSystem(system, "gebt_system_copy_structural_matrices");
+        status != GEBT_OK) {
+        return status;
+    }
+    if (n == nullptr) {
+        return StoreError(system->err, GEBT_INVALID_ARGUMENT,
+                          "gebt_system_copy_structural_matrices: NULL n");
+    }
+    const std::size_t dimension = 6u * system->beam.NumNodes();
+    *n = dimension;
+    // Two-stage: all three NULL means "report the dimension only". All three must be supplied
+    // together, otherwise there is no way to tell which matrices the caller wants.
+    if (mass == nullptr && stiffness == nullptr && damping == nullptr) {
+        ClearError(system->err);
+        return GEBT_OK;
+    }
+    if (mass == nullptr || stiffness == nullptr || damping == nullptr) {
+        return StoreError(system->err, GEBT_INVALID_ARGUMENT,
+                          "gebt_system_copy_structural_matrices: pass all three matrix buffers "
+                          "(or none, for the dimension-only query)");
+    }
+    // capacity_each is the capacity of EACH buffer in doubles; every matrix is n x n. Divide
+    // instead of multiplying so a huge dimension cannot overflow size_t.
+    if (dimension != 0 && capacity_each / dimension < dimension) {
+        return StoreError(system->err, GEBT_SIZE_MISMATCH,
+                          "gebt_system_copy_structural_matrices: capacity_each is too small; n "
+                          "holds the matrix dimension, so each buffer needs n*n doubles");
+    }
+    return Guard(system->err, [&] {
+        const auto copy = [dimension](const gebt::api::DenseMatrix& matrix, double* out) {
+            // The facade contract is rows == cols == n_system_dofs and values.size() == rows*cols.
+            // Exporting a matrix of any other shape would silently produce a wrong layout, so
+            // report an internal inconsistency instead.
+            if (matrix.rows != dimension || matrix.cols != dimension ||
+                matrix.values.size() != dimension * dimension) {
+                throw std::logic_error(
+                    "gebt_system_copy_structural_matrices: facade matrix dimension does not match "
+                    "6 * NumNodes()");
+            }
+            if (dimension != 0) {
+                std::memcpy(out, matrix.values.data(), dimension * dimension * sizeof(double));
+            }
+        };
+        // The matrices are already row major and dense at the boundary (DenseMatrix::values), so
+        // the copy is a flat memcpy; the core assembles them sparsely and the facade densifies the
+        // top-left n_system_dofs block (constraint rows/columns excluded, no elimination).
+        copy(system->beam.GetMassMatrix(), mass);
+        copy(system->beam.GetStiffnessMatrix(), stiffness);
+        copy(system->beam.GetDampingMatrix(), damping);
+    });
 }
 
 extern "C" gebt_status gebt_system_save(gebt_system* system) {

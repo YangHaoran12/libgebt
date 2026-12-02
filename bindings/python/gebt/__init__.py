@@ -10,9 +10,13 @@ Object model
 * :class:`Model` -- geometry/topology/constraint definitions; frozen by :meth:`Model.finalize`.
   ABI v1.1 adds standalone nodes (:meth:`Model.add_node`), point masses
   (:meth:`Model.add_mass_element`), axial springs (:meth:`Model.add_spring_element`) and the
-  :class:`RotationControl` constraint kind.
+  :class:`RotationControl` constraint kind.  ABI v1.2 adds the reference twist array
+  (``Model.add_beam(twist=[(s, angle), ...])``), the :class:`SphericalJoint` (3 rows) and
+  :class:`RevoluteJointTorque` (5 rows + torque) constraint kinds.
 * :class:`System` -- one simulation, a private snapshot of a finalized model.  One model can
-  create any number of independent systems.
+  create any number of independent systems.  ABI v1.2 adds ``System.num_system_dofs``,
+  :meth:`System.structural_matrices` (dense ``(n, n)`` ``(M, K, C)``), and the per-node initial
+  conditions :meth:`System.set_node_velocity` / :meth:`System.set_node_acceleration`.
 * :class:`Simulation` -- convenience shell holding one model plus one system (context manager).
 
 Node numbering (ABI v1.1): standalone nodes come first (``0 .. n-1``, in ``add_node`` order),
@@ -93,15 +97,17 @@ from ._model import (
     Model,
     Prescribed,
     RevoluteJoint,
+    RevoluteJointTorque,
     RigidJoint,
     RotationControl,
     Simulation,
     SolutionParams,
+    SphericalJoint,
     StepResult,
     System,
 )
 
-__version__ = "1.1"
+__version__ = "1.2"
 
 __all__ = [
     # version / loading
@@ -135,6 +141,8 @@ __all__ = [
     "RigidJoint",
     "RevoluteJoint",
     "RotationControl",
+    "SphericalJoint",
+    "RevoluteJointTorque",
     # exceptions
     "GebtError",
     "GebtInvalidArgumentError",

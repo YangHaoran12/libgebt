@@ -385,6 +385,13 @@ add_executable(gebt_api_elements tests/api_elements.cpp)
 target_link_libraries(gebt_api_elements PRIVATE gebt)
 add_test(NAME api_elements COMMAND gebt_api_elements)
 
+# v1.2 facade acceptance: spherical joint (RigidJoint6DOFsTo3DOFs), revolute joint with a torque
+# control signal, per-node initial velocity/acceleration, dense structural matrix export, and the
+# reference-twist regression -- each compared step by step against the equivalent low-level model.
+add_executable(gebt_api_v12 tests/api_v12.cpp)
+target_link_libraries(gebt_api_v12 PRIVATE gebt)
+add_test(NAME api_v12 COMMAND gebt_api_v12)
+
 # C ABI acceptance tests (include/gebt/gebt_c.h): the same dynamic_composite golden through the C
 # ABI, plus the error-code / handle-semantics contract.
 add_executable(gebt_capi_single_beam tests/capi_single_beam.cpp)
@@ -403,6 +410,13 @@ add_test(NAME capi_contract COMMAND gebt_capi_contract)
 add_executable(gebt_capi_elements tests/capi_elements.cpp)
 target_link_libraries(gebt_capi_elements PRIVATE gebt)
 add_test(NAME capi_elements COMMAND gebt_capi_elements)
+
+# C ABI v1.2 additions: spherical joint (kind 5), revolute-joint torque (kind 6), reference twist
+# arrays, structural matrix export and per-node initial velocity/acceleration, each compared with
+# the equivalent model built through the C++ facade.
+add_executable(gebt_capi_v12 tests/capi_v12.cpp)
+target_link_libraries(gebt_capi_v12 PRIVATE gebt)
+add_test(NAME capi_v12 COMMAND gebt_capi_v12)
 
 # The C header must compile as plain C11 (it is the only C-facing header in the project, and the
 # project itself is C++-only, so this test is what keeps it honest).

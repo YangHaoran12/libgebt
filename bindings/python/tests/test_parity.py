@@ -12,6 +12,12 @@ Since ABI v1.1 the dynamic registry also covers standalone nodes, point masses, 
 ``RotationControl`` (``xval_mass_force``, ``xval_precession``, ``xval_spring_mass``,
 ``xval_rotation_control``, ``xval_compound_rotation``, ``xval_revolute_joint``), and the two
 rotating-beam cases reproduce their goldens strictly (the velocity-only root initial state).
+ABI v1.2 adds the four cases that used to be skips: ``xval_heavy_top`` and
+``xval_heavy_top_regression`` (``SphericalJoint`` + ``MassElement`` under gravity),
+``xval_generator_torque`` (``RevoluteJointTorque``) and ``xval_beam_damping``
+(``System.structural_matrices()`` + ``System.set_node_velocity``).  Only ``xval_iea15mw`` is left,
+as a discretisation gap: the dump carries refined, already-twisted sections but not the user
+sections + twist distribution the high-level builder takes (see ``mirror_dynamic.SKIPPED``).
 
 The C++ side is deliberately *not* the low-level ``gebt::Model`` API the ``tests/*.cpp`` drivers
 use: it is the same facade the C ABI (and therefore the Python package) calls, so what this test
@@ -21,8 +27,9 @@ parameters, node numbering and the reported state -- rather than one shared impl
 Criterion (per case): ``steps``, ``dt`` and the node count must match, and every state component
 must satisfy ``|python - cpp| <= atol + rtol * |cpp|`` with ``atol = 1e-11``, ``rtol = 1e-9``.
 The tolerance is intentionally loose enough for a different build of the same library on the
-Python side; on this checkout the measured difference is exactly 0.0 for every case (both paths
-end in the same compiled facade).
+Python side; on this checkout the measured difference is exactly 0.0 for every case except
+``xval_beam_damping`` (1.6e-15, an eigenvector from two different eigensolvers) -- both paths end
+in the same compiled facade.
 
 Running it writes a report to ``bindings/python/tests/PARITY.md``.
 
@@ -197,18 +204,31 @@ class ParityReport:
             "",
             "## Notes",
             "",
-            "- **Measured difference is exactly 0.0 for every case on this checkout.**  The Python",
-            "  package reaches the library through the C ABI, whose beam/constraint entry points",
-            "  configure this same `gebt::api` facade (`src/api/c_api.cpp`), so both ends run the",
-            "  same compiled code on the same input.  The tolerance above is the harness contract",
-            "  for a Python side built differently, not slack the current result needs.",
+            "- **Measured difference is exactly 0.0 for every case on this checkout except",
+            "  `xval_beam_damping` (1.6e-15).**  The Python package reaches the library through the",
+            "  C ABI, whose beam/constraint entry points configure this same `gebt::api` facade",
+            "  (`src/api/c_api.cpp`), so both ends run the same compiled code on the same input.",
+            "  `xval_beam_damping` is the exception because its initial velocity is an eigenvector:",
+            "  numpy's Cholesky-reduced `eigh` and the C++ `GeneralizedEigenSolver` agree to",
+            "  round-off, not bit for bit.  The tolerance above is the harness contract for a",
+            "  Python side built differently, not slack the current result needs.",
             "- **Standalone nodes are built the same way on both sides.**  ABI v1.1 has node-only",
             "  bodies, so the mass/spring/rotation-control cases create their hub, mass and ground",
             "  nodes with `Model.add_node` / `InterfaceBuilder::AddNode`; `xval_massless` does the",
-            "  same for its massless hub.  The three joint cases that predate v1.1 (`bearing_chain`,",
+            "  same for its massless hub.  The v1.2 cases do too: the heavy top's body and ground",
+            "  and the generator-torque train's shaft/azimuth/hub are standalone nodes on both ends.",
+            "  The three joint cases that predate v1.1 (`bearing_chain`,",
             "  `hub_multi_blade`, `revolute_joint`) still materialise their massless nodes as a",
             "  zero-mass, zero-stiffness beam on both sides, and both sides drop those inert rows",
             "  from the printed state.",
+            "- **`xval_beam_damping` runs two models on both sides.**  The first (undeformed, any",
+            "  dt) supplies the structural matrices for the `K v = lambda M v` eigenproblem; the",
+            "  C++ side uses `GetMassMatrix`/`GetStiffnessMatrix` with the reduced 24x24 blocks and",
+            "  `SetNodeVelocity`, the Python side `System.structural_matrices()` and",
+            "  `System.set_node_velocity`.  The second model is built with the eigen-derived dt,",
+            "  because the step size is fixed when the model/system is created on both ends; the two",
+            "  eigensolvers give omega to 1.5e-13 relative, so the secondary dt check (1e-12",
+            "  relative) still passes with margin.",
             "- **`static_load_bisection` compares part 1** (the full-load rollup), as documented on",
             "  `mirror_static.MirrorCaseRun`; both sides still run part 2, hence `steps = 2`.",
             "- **`curved_bending` is driven through `step::Step()` on both sides** (the bisection),",
@@ -223,8 +243,8 @@ class ParityReport:
             "",
             "## Cases with no Python mirror (not parity candidates)",
             "",
-            f"The {len(excluded)} `mirror_dynamic.SKIPPED` cases cannot be built through ABI v1.1,",
-            "so neither side has a CaseRun to compare.  Their recorded reasons:",
+            f"The {len(excluded)} `mirror_dynamic.SKIPPED` case(s) cannot be built through the",
+            "public Python API, so neither side has a CaseRun to compare.  Their recorded reasons:",
             "",
             "| case | reason |",
             "|---|---|",
