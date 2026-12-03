@@ -38,6 +38,10 @@ with gebt.Simulation(model) as sim:
     print(result.converged, sim.node_states()[-1]["displacement"][:3])
 ```
 
+Runnable tutorials: [`bindings/python/examples/`](bindings/python/examples/README.md) -- a static
+cantilever checked against Euler-Bernoulli and an IEA-15MW blade free-decay run, both
+self-checking (`PASS`/`FAILED`) and exercised by `tests/test_examples.py`.
+
 Run the Python test suite (pytest; `GEBT_LIB` defaults to `build/libgebt.so` in the tests):
 
 ```sh
@@ -45,13 +49,14 @@ GEBT_LIB=$PWD/build/libgebt.so PYTHONPATH=$PWD/bindings/python \
     python3 -m pytest bindings/python/tests -q
 ```
 
-The pytest suite is **121 passed / 0 skipped**: the C ABI contract, the `dynamic_composite` golden,
-the C++-test mirrors, the cross-language parity harness, and **fourteen** `xval/*.tsv` trajectories
-reproduced strictly through the Python API step by step (`xval_rotating_beam`, `xval_massless`,
-`xval_heavy_top`, `xval_heavy_top_regression`, `xval_generator_torque`, `xval_beam_damping` and
-`xval_iea15mw` included -- ABI v1.1's velocity-only root initial state, ABI v1.2's spherical joint,
-joint torque, structural-matrix export and per-node initial velocity, and ABI v1.3's explicit
-geometry closed the last gaps). `xval_iea15mw` is the parity-dump case as well: the golden and the
+The pytest suite is **123 passed / 0 skipped**: the C ABI contract, the `dynamic_composite` golden,
+the C++-test mirrors, the cross-language parity harness, the runnable tutorials, and **fourteen**
+`xval/*.tsv` trajectories reproduced strictly through the Python API step by step
+(`xval_rotating_beam`, `xval_massless`, `xval_heavy_top`, `xval_heavy_top_regression`,
+`xval_generator_torque`, `xval_beam_damping` and `xval_iea15mw` included -- ABI v1.1's velocity-only
+root initial state, ABI v1.2's spherical joint, joint torque, structural-matrix export and per-node
+initial velocity, and ABI v1.3's explicit geometry closed the last gaps). `xval_iea15mw` is the
+parity-dump case as well: the golden and the
 dump are the final kynema discretisation (11 nodes with their element coordinate, 50 refined
 twist-rotated sections, 50 quadrature points), which only the explicit entry point can express;
 both the C++ test and the Python mirror read it from `xval/data/iea15mw_beam.tsv`, and the mirror

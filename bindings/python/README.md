@@ -62,6 +62,28 @@ with gebt.Simulation(model) as sim:          # or: sim = model.system()
     print(result.converged, tip["displacement"][:3])
 ```
 
+## Tutorials
+
+Two runnable, self-checking tutorials in [`examples/`](examples/README.md) walk through the API
+end to end; each prints its measured numbers and ends with a single `PASS` / `FAILED` line, and
+both are run by [`tests/test_examples.py`](tests/test_examples.py) in `--quick` mode:
+
+| script | what it shows |
+|---|---|
+| [`examples/cantilever_static.py`](examples/cantilever_static.py) | `Model` -> `finalize()` -> `system()` -> `set_tip_load` -> `step()` on a clamped cantilever, verified against Euler-Bernoulli `F L^3 / (3 E I)` (one static step, < 2 % error). |
+| [`examples/iea15mw_free_decay.py`](examples/iea15mw_free_decay.py) | the IEA-15MW blade from `read_iea15mw_beam_tsv`: explicit geometry (`nodes=`/`sections=`/`quadrature=`), a static preload used as the initial displacement, then free decay with a period and log-decrement estimate (`--plot` optional). |
+
+```sh
+GEBT_LIB=$PWD/build/libgebt.so PYTHONPATH=$PWD/bindings/python \
+    python3 bindings/python/examples/cantilever_static.py --quick
+GEBT_LIB=$PWD/build/libgebt.so PYTHONPATH=$PWD/bindings/python \
+    python3 bindings/python/examples/iea15mw_free_decay.py --quick
+```
+
+Options (`--quick`, `--length`/`--force`, `--steps`, `--data`, `--plot`), expected output and
+dependencies (numpy; matplotlib only for `--plot`) are documented in
+[`examples/README.md`](examples/README.md).
+
 ## API overview
 
 | object | what it is |
@@ -431,8 +453,10 @@ initial velocity/acceleration -- and the v1.3 additions: the 416 B `BeamInput` /
 `gebt_quadrature_point` layout, explicit geometry vs the fitted path on the same discretisation,
 the explicit node-record round trip and the Python-side / library-side error contract), the
 `dynamic_composite` cross-validation golden
-(`test_golden.py`: 200 steps, `|Δ| ≤ atol + rtol·|golden|`, measured worst ≈ 5.3e-10) and the
-README example (`test_readme_example.py`).
+(`test_golden.py`: 200 steps, `|Δ| ≤ atol + rtol·|golden|`, measured worst ≈ 5.3e-10), the
+README example (`test_readme_example.py`) and the runnable tutorials (`test_examples.py`:
+both `examples/*.py` scripts run as subprocesses with `--quick`, expecting exit status 0 and a
+`PASS` line).
 
 `test_mirror_static.py` and `test_mirror_dynamic.py` mirror the C++ acceptance tests through the
 Python API: `mirror_static.py` / `mirror_dynamic.py` hold the case builders and expose a `CASES`
@@ -443,7 +467,7 @@ v1.2 spherical joint / joint torque / structural-matrix eigenproblem, the v1.3 e
 IEA-15MW blade, and the `Model` body/node numbering. `mirror_dynamic.SKIPPED` is empty: every
 ctest case with a Python counterpart is also a parity candidate.
 
-On this checkout the suite is **121 passed / 0 skipped**.  Fourteen `xval/*.tsv` golden
+On this checkout the suite is **123 passed / 0 skipped**.  Fourteen `xval/*.tsv` golden
 trajectories are reproduced through this package with the golden's own criterion
 (`|Δ| ≤ atol + rtol·|golden|`), and every run reports the measured worst:
 
