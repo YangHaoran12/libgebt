@@ -39,8 +39,9 @@ with gebt.Simulation(model) as sim:
 ```
 
 Runnable tutorials: [`bindings/python/examples/`](bindings/python/examples/README.md) -- a static
-cantilever checked against Euler-Bernoulli and an IEA-15MW blade free-decay run, both
-self-checking (`PASS`/`FAILED`) and exercised by `tests/test_examples.py`.
+cantilever checked against Euler-Bernoulli and an IEA-15MW blade free-decay run that reads the
+windIO YAML deck directly in Python (`gebt.read_windio_blade_yaml`; `--data` runs kynema's TSV
+dump instead), both self-checking (`PASS`/`FAILED`) and exercised by `tests/test_examples.py`.
 
 Run the Python test suite (pytest; `GEBT_LIB` defaults to `build/libgebt.so` in the tests):
 
@@ -49,7 +50,7 @@ GEBT_LIB=$PWD/build/libgebt.so PYTHONPATH=$PWD/bindings/python \
     python3 -m pytest bindings/python/tests -q
 ```
 
-The pytest suite is **123 passed / 0 skipped**: the C ABI contract, the `dynamic_composite` golden,
+The pytest suite is **130 passed / 0 skipped**: the C ABI contract, the `dynamic_composite` golden,
 the C++-test mirrors, the cross-language parity harness, the runnable tutorials, and **fourteen**
 `xval/*.tsv` trajectories reproduced strictly through the Python API step by step
 (`xval_rotating_beam`, `xval_massless`, `xval_heavy_top`, `xval_heavy_top_regression`,

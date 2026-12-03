@@ -111,7 +111,7 @@ from ._model import (
     StepResult,
     System,
 )
-from .io import read_iea15mw_beam_tsv
+from .io import read_iea15mw_beam_tsv, read_windio_blade_yaml
 
 __version__ = "1.3"
 
@@ -127,6 +127,7 @@ __all__ = [
     "loaded_library_path",
     # io
     "read_iea15mw_beam_tsv",
+    "read_windio_blade_yaml",
     # node layout
     "NODE_DTYPE",
     "NODE_COLUMNS",

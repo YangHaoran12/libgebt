@@ -2,8 +2,10 @@
 
 ctypes binding over the C ABI in [`include/gebt/gebt_c.h`](../../include/gebt/gebt_c.h)
 (currently **C ABI v1.3**, `GEBT_ABI_VERSION == 0x00010003`).
-Pure Python; the only runtime dependency is **numpy** (data exchange: structured node arrays and
-zero-copy load buffers). There is no build step and no pybind11/cffi.
+Pure Python; the required runtime dependency is **numpy** (data exchange: structured node arrays
+and zero-copy load buffers). **PyYAML** is an optional dependency of the windIO reader
+(`gebt.read_windio_blade_yaml`, `pip install pyyaml`); nothing else is needed. There is no build
+step and no pybind11/cffi.
 
 ## Setup
 
@@ -71,7 +73,7 @@ both are run by [`tests/test_examples.py`](tests/test_examples.py) in `--quick` 
 | script | what it shows |
 |---|---|
 | [`examples/cantilever_static.py`](examples/cantilever_static.py) | `Model` -> `finalize()` -> `system()` -> `set_tip_load` -> `step()` on a clamped cantilever, verified against Euler-Bernoulli `F L^3 / (3 E I)` (one static step, < 2 % error). |
-| [`examples/iea15mw_free_decay.py`](examples/iea15mw_free_decay.py) | the IEA-15MW blade from `read_iea15mw_beam_tsv`: explicit geometry (`nodes=`/`sections=`/`quadrature=`), a static preload used as the initial displacement, then free decay with a period and log-decrement estimate (`--plot` optional). |
+| [`examples/iea15mw_free_decay.py`](examples/iea15mw_free_decay.py) | the IEA-15MW blade read from windIO YAML with `read_windio_blade_yaml`: explicit geometry (`nodes=`/`sections=`/`quadrature=`), a static preload used as the initial displacement, then free decay with a period and log-decrement estimate (`--data` runs the kynema TSV dump instead; `--plot` optional). |
 
 ```sh
 GEBT_LIB=$PWD/build/libgebt.so PYTHONPATH=$PWD/bindings/python \
@@ -80,9 +82,9 @@ GEBT_LIB=$PWD/build/libgebt.so PYTHONPATH=$PWD/bindings/python \
     python3 bindings/python/examples/iea15mw_free_decay.py --quick
 ```
 
-Options (`--quick`, `--length`/`--force`, `--steps`, `--data`, `--plot`), expected output and
-dependencies (numpy; matplotlib only for `--plot`) are documented in
-[`examples/README.md`](examples/README.md).
+Options (`--quick`, `--length`/`--force`, `--steps`, `--yaml`, `--data`, `--plot`), expected
+output and dependencies (numpy; PyYAML for the YAML tutorial; matplotlib only for `--plot`) are
+documented in [`examples/README.md`](examples/README.md).
 
 ## API overview
 
@@ -95,7 +97,8 @@ dependencies (numpy; matplotlib only for `--plot`) are documented in
 | `gebt.StepResult` | `converged`, `iterations`, `solve_attempts`, `load_factor`, `linear_solve_failed`, `errors` (with `step(capture_errors=True)`). |
 | constraints | `gebt.Fixed(node)`, `gebt.Prescribed(node, u=(3,), q=(4,) wxyz)`, `gebt.RigidJoint(node_a, node_b)`, `gebt.RevoluteJoint(node_a, node_b, axis=(0, 0, 1))`, `gebt.RotationControl(node_a, node_b, axis=(0, 0, 1), control=0.0)`, `gebt.SphericalJoint(node_a, node_b)` (v1.2, 3 rows), `gebt.RevoluteJointTorque(node_a, node_b, axis=(0, 0, 1), torque=0.0)` (v1.2, 5 rows + torque). |
 | `gebt.NODE_DTYPE` | numpy structured dtype of one node record (`id`, `position[7]`, `displacement[7]`, `velocity[6]`, `acceleration[6]`, `loads[6]`; 264 B, `align=True`). `gebt.NODE_COLUMNS == 32`. |
-| `gebt.read_iea15mw_beam_tsv` | reader for `xval/data/iea15mw_beam.tsv` (also `gebt.io.read_iea15mw_beam_tsv`): returns `nodes`/`sections`/`quadrature`/`mu` in exactly the shape `add_beam` takes. A YAML/TSV-deck translator lives *here*, in Python; the library never parses a deck (see "Explicit geometry (YAML in Python)"). |
+| `gebt.read_windio_blade_yaml` | windIO YAML reader (also `gebt.io.read_windio_blade_yaml`): reads `components.blade.outer_shape_bem.{reference_axis,twist}` and `...elastic_properties_mb.six_x_six.{stiff_matrix,inertia_matrix}` from a deck and returns `nodes`/`sections`/`quadrature`/`mu` in exactly the shape `add_beam` takes (11 nodes, 20 sections/quadrature points by default). Needs PyYAML. A deck translator lives *here*, in Python; the library never parses a deck (see "Explicit geometry (YAML in Python)"). |
+| `gebt.read_iea15mw_beam_tsv` | reader for the regression dump `xval/data/iea15mw_beam.tsv` (also `gebt.io.read_iea15mw_beam_tsv`): the same dict shape, the FINAL kynema discretisation (11 nodes / 50 sections / 50 quadrature points). |
 | `gebt.CONSTRAINT_KINDS` | `gebt_constraint.kind` by name: `fixed=0`, `prescribed=1`, `rigid_joint=2`, `revolute_joint=3`, `rotation_control=4`, `spherical_joint=5`, `revolute_joint_torque=6` (`CONSTRAINT_KIND_NAMES` is the inverse). |
 
 `System` methods: `step(strict=False, capture_errors=False)`, `set_node_load(node, loads6)`,
@@ -316,12 +319,13 @@ reference-axis fit, no root placement, no section refinement, no GL/GLL generato
 **Who translates a YAML deck?** Not the library -- it deliberately has no parser for windIO,
 OpenFAST or any other input format. The translation from a deck to the flat arrays (nodes, 6x6
 sections, `(xi, weight)` points, `mu`) belongs to the caller: a Python script, a preprocessor, or
-the package's own `gebt.io` reader for structured dumps. That keeps "input-format adaptation"
-and "interface numerics" separate: the interface takes 36-value matrices and explicit quadrature,
-the adapter knows the YAML key layout. `read_iea15mw_beam_tsv` below is the worked example: the
-data is the geometry kynema-fmb's `BeamBuilder` produced from the IEA-15MW windIO deck, dumped
-once by `xval/kynema/gen_iea15mw.cpp` and read by both the C++ cross-validation test and its
-Python mirror.
+the package's own `gebt.io` readers. That keeps "input-format adaptation" and "interface
+numerics" separate: the interface takes 36-value matrices and explicit quadrature, the adapter
+knows the YAML key layout. `read_windio_blade_yaml` is the user-facing one (it reads a windIO
+deck with PyYAML and builds a tutorial-grade discretisation of it). `read_iea15mw_beam_tsv` is
+the regression one: the geometry kynema-fmb's `BeamBuilder` produced from the IEA-15MW windIO
+deck, dumped once by `xval/kynema/gen_iea15mw.cpp` and read by both the C++ cross-validation
+test and its Python mirror.
 
 **`Model.add_beam(nodes=..., quadrature=...)`.** The explicit path takes:
 
@@ -362,6 +366,28 @@ model.add_beam(
 
 `Model.body_node_range` bookkeeping follows the explicit node count, so constraints/loads on body
 `b` still work: body `b` owns exactly the nodes you passed, in the order you passed them.
+
+#### Example: windIO deck -> explicit geometry (user input)
+
+```python
+import gebt
+
+beam = gebt.read_windio_blade_yaml("xval/data/iea15mw_blade.yaml")   # needs PyYAML
+print(beam["n_nodes"], beam["n_sections"], beam["n_quad"])           # 11 20 20
+model = gebt.Model(dynamic=False, dt=1.0, rho_inf=1.0)
+body = model.add_beam(nodes=beam["nodes"], sections=beam["sections"],
+                      quadrature=beam["quadrature"], damping=beam["mu"], root="fixed")
+model.finalize()
+```
+
+The returned dict has the same shape as the TSV reader's (`nodes` as `(s, x0_7)`, `sections` as
+`(s, M6, C6)` in the material frame, `quadrature` as `(xi, weight)` with weights summing to 2,
+`mu`, the counts and a `meta` block). The deck's span axis is +z; the reader re-expresses the
+geometry and the 6x6 sections in libgebt's beam frame (reference axis on +x) and applies the
+NEGATED reference twist about local 1, so the section matrices agree to round-off with the
+`iea15mw_beam.tsv` dump at equal `s`. The discretisation, however, is the reader's own
+(cosine-spaced nodes, 2-point Gauss-Legendre per segment) -- a tutorial-grade model, not a
+mirror of kynema's fit.
 
 #### Example: IEA-15MW blade from a structured dump
 

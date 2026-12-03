@@ -27,15 +27,36 @@ reference geometry) is unchanged.
 
 Explicit geometry: the YAML -> arrays translation lives in Python
 ------------------------------------------------------------------
-The library never parses YAML or any other deck format.  ``gebt.io.read_iea15mw_beam_tsv``
-reads ``xval/data/iea15mw_beam.tsv``: the FINAL discretisation that kynema-fmb's
-``BeamBuilder`` produced from the windIO deck and the cross-validation generator dumped
-(11 nodes with their element coordinate ``s`` and global reference pose ``x0``, 50 refined
-sections already twist-rotated into the final material frame, the 50 ``(xi, weight)``
-quadrature points, and the damping vector ``mu``).  ``add_beam(nodes=..., sections=...,
-quadrature=...)`` uses that discretisation verbatim -- no reference-axis fit, no root
-placement, no section refinement, no quadrature generator.  Phase 2 hands the same arrays
-back, only adding ``u0`` to each node.
+The library never parses YAML or any other deck format.  Translating an input deck into the
+flat arrays ``add_beam`` takes is the caller's job, and this tutorial shows the user-facing way
+to do it: ``gebt.read_windio_blade_yaml`` reads the windIO deck and returns explicit
+``nodes``/``sections``/``quadrature``/``mu`` lists in exactly the shape ``add_beam(nodes=...,
+sections=..., quadrature=...)`` accepts.  It reads only the four windIO blade keys the case
+needs -- ``outer_shape_bem.reference_axis.{x,y,z}``, ``outer_shape_bem.twist`` and
+``elastic_properties_mb.six_x_six.{stiff_matrix,inertia_matrix}`` -- and produces:
+
+* 11 nodes on a cosine distribution ``0.5 (1 - cos(pi i / 10))``, each a reference-axis point
+  plus a ``[qw, qx, qy, qz]`` quaternion built from the unit tangent (central differences,
+  one-sided at the ends);
+* 20 sections at the 2-point Gauss-Legendre points of 10 equal segments: the windIO 21
+  upper-triangle values interpolated at ``s``, expanded to a symmetric 6x6, re-expressed in
+  libgebt's beam frame (the deck's span is +z, the beam's local 1 axis is +x) and rotated by
+  the NEGATED reference twist about local 1 (kynema's ``AddRefAxisTwist(grid, -twist)``);
+* the matching 20 quadrature points, ``xi = 2 s - 1`` with weights summing to 2.
+
+That is a **simplified** discretisation chosen for a tutorial, not a mirror of kynema's
+pipeline.  kynema-fmb's builder fits a spline, refines the sections and builds its own
+segmented rule; its final model is dumped in ``xval/data/iea15mw_beam.tsv`` (11 nodes, 50
+refined already-twist-rotated sections, 50 quadrature points, ``mu``), which is what the C++
+cross-validation test (``tests/xval_iea15mw.cpp``) and the Python mirror
+(``tests/mirror_dynamic.py``) run.  ``--data PATH`` switches this tutorial to that dump, so the
+two paths can be compared on the same screen.  The YAML path is the one a user starts from; the
+TSV path is regression data.
+
+The static and dynamic models are unchanged: ``add_beam`` uses the arrays verbatim -- the
+library does no reference-axis fit, no root placement, no section refinement and no quadrature
+generation on the explicit path.  Phase 2 hands the same arrays back, only adding ``u0`` to
+each node.
 
 What is measured
 ----------------
@@ -46,9 +67,9 @@ What is measured
 * ``A1`` -- the first peak after the first zero crossing, and the logarithmic decrement
   ``delta = ln(A0 / A1) / n_cycles``.
 
-``rho_inf = 0.4`` adds a little numerical damping (generalized-alpha); the geometry dump
-has ``mu = 0``, so this free decay is damped mostly by the integrator, not by material
-damping.  The static equilibrium shape is also not a pure first mode (it contains
+``rho_inf = 0.4`` adds a little numerical damping (generalized-alpha); neither reader supplies
+material damping (``mu = 0``), so this free decay is damped mostly by the integrator, not by
+the section damping.  The static equilibrium shape is also not a pure first mode (it contains
 higher-mode content), so the peak-to-peak decay is only a rough estimate -- which is
 exactly what a tutorial needs.  The precise golden comparison against kynema-fmb lives in
 the pytest mirror (``bindings/python/tests/mirror_dynamic.py``), not here.
@@ -62,11 +83,13 @@ Run
     # ... --quick               200 steps instead of 2000 (no period estimate)
     # ... --steps 1000          explicit step count
     # ... --force=-200e3       a different tip load
-    # ... --data path/to/iea15mw_beam.tsv
+    # ... --yaml path/to/IEA-15-240-RWT.yaml     another windIO deck
+    # ... --data path/to/iea15mw_beam.tsv      the kynema builder dump (regression data)
     # ... --plot               also write iea15mw_free_decay.png (needs matplotlib)
 
 The last line of the output is ``PASS`` or ``FAILED`` (``tests/test_examples.py`` greps
-for it and requires exit status 0).
+for it and requires exit status 0).  Reading the YAML needs PyYAML (``pip install pyyaml``);
+nothing beyond numpy is required otherwise.
 """
 
 from __future__ import annotations
@@ -113,6 +136,15 @@ DYNAMIC_PARAMS = dict(
 PERIOD_RANGE = (1.0, 20.0)
 
 
+def default_yaml_path():
+    """``<repo>/xval/data/iea15mw_blade.yaml``, located relative to this file.
+
+    The script may be started from any working directory; ``--yaml`` overrides the path.
+    """
+    repo_root = Path(__file__).resolve().parents[3]  # examples -> python -> bindings -> repo
+    return repo_root / "xval" / "data" / "iea15mw_blade.yaml"
+
+
 def default_data_path():
     """``<repo>/xval/data/iea15mw_beam.tsv``, located relative to this file.
 
@@ -122,19 +154,35 @@ def default_data_path():
     return repo_root / "xval" / "data" / "iea15mw_beam.tsv"
 
 
-def read_geometry(path):
-    """Read the blade discretisation, printing a clear error and returning ``None`` if absent."""
+def read_geometry(path, kind):
+    """Read the blade discretisation, printing a clear error and returning ``None`` on failure.
+
+    ``kind`` is ``"yaml"`` (windIO deck, translated by :func:`gebt.read_windio_blade_yaml`) or
+    ``"tsv"`` (the kynema builder's final discretisation).
+    """
     path = Path(path)
     if not path.is_file():
         print(f"error: IEA-15MW geometry file not found: {path}", file=sys.stderr)
-        print(
-            "       pass --data <path>, or run from a source checkout that contains "
-            "xval/data/iea15mw_beam.tsv",
-            file=sys.stderr,
-        )
+        if kind == "yaml":
+            print(
+                "       pass --yaml <path>, or run from a source checkout that contains "
+                "xval/data/iea15mw_blade.yaml",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "       pass --data <path>, or run from a source checkout that contains "
+                "xval/data/iea15mw_beam.tsv",
+                file=sys.stderr,
+            )
         return None
     try:
-        return gebt.io.read_iea15mw_beam_tsv(path)
+        if kind == "tsv":
+            return gebt.read_iea15mw_beam_tsv(path)
+        return gebt.read_windio_blade_yaml(path)
+    except ImportError as error:
+        print(f"error: reading windIO YAML requires PyYAML: {error}", file=sys.stderr)
+        return None
     except ValueError as error:
         print(f"error: malformed IEA-15MW geometry file: {error}", file=sys.stderr)
         return None
@@ -330,18 +378,31 @@ def run(args):
         steps = int(args.steps)
     force = float(args.force)
 
-    data_path = Path(args.data) if args.data else default_data_path()
-    beam = read_geometry(data_path)
+    if args.data is not None:
+        source_kind = "tsv"
+        source_path = Path(args.data)
+    else:
+        source_kind = "yaml"
+        source_path = Path(args.yaml) if args.yaml is not None else default_yaml_path()
+    beam = read_geometry(source_path, source_kind)
     if beam is None:
         print("FAILED")
         return 1
 
     print("IEA-15MW blade free decay (tutorial 2)")
-    print(f"  data: {Path(data_path).resolve()}")
+    print(f"  source: {Path(source_path).resolve()}")
+    if source_kind == "yaml":
+        print("          windIO YAML -> explicit arrays (gebt.read_windio_blade_yaml)")
+    else:
+        print("          kynema builder TSV dump (regression data)")
     print(
         f"  discretisation: {beam['n_nodes']} nodes, {beam['n_sections']} sections, "
         f"{beam['n_quad']} quadrature points"
     )
+    if source_kind == "yaml":
+        print("  note: the YAML path uses this tutorial's simplified discretisation (cosine-spaced")
+        print("        nodes, 2-point Gauss-Legendre per segment); it is NOT a golden mirror of")
+        print("        kynema's builder.  Pass --data ... to run the exact TSV discretisation.")
     print(f"  damping mu = {np.array2string(beam['mu'], precision=3)}")
     print(f"  tip force Fz = {force:g} N, dt = {DT:g} s, rho_inf = {RHO_INF:g}, steps = {steps}")
 
@@ -461,9 +522,16 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Tutorial 2: IEA-15MW blade free decay after a static tip preload."
     )
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--yaml", default=None,
+        help="windIO blade deck to read in Python (default: "
+        "<repo>/xval/data/iea15mw_blade.yaml)",
+    )
+    source.add_argument(
         "--data", default=None,
-        help="IEA-15MW geometry TSV (default: <repo>/xval/data/iea15mw_beam.tsv)",
+        help="compare against kynema's builder dump instead of the YAML "
+        "(default: <repo>/xval/data/iea15mw_beam.tsv)",
     )
     parser.add_argument(
         "--force", type=float, default=DEFAULT_FORCE,
